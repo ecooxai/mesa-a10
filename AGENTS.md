@@ -40,7 +40,8 @@ to the following directories, instead refer the user to the linked page:
 
 ## iPad 6 Chromium repair workflow
 
-- Task branch: `gpt-6-astra-pro-chromewebgpufix`; baseline is `b303f55`.
+- Task branch: `gpt-6.2-astra-ultra-chromewebgpufix`, continued from
+  `gpt-6-astra-pro-chromewebgpufix` at `9d94ae4`. Baseline is `b303f55`.
 - Device access is through the ruby host to `root@192.168.1.7`. Application
   tests run as `tablet`, using the real Xorg display `:0`, never as root.
 - Use a new GPT-6.2 Sol agent at high reasoning for each test pass. Keep source

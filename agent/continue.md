@@ -1,10 +1,10 @@
 # iPad 6 Chromium GPU repair — continuation
 
-Updated2026-11-26 by GPT-6 Astra Pro / compute_pds_fix through wtruby.
+Updated 2026-11-26 by GPT-6.2 Astra ultra / astra_ultra_driver through wtruby.
 Overall start2026-11-26 08:17UTC; hard stop2026-11-26 11:17UTC.
 Current task score45/100: focused empty dispatch fixed, actual game still fails.
-Previous continuation archived at archive/continue-gpt-6-astra-pro-compute_pds_fix-wtruby-20261126T095129Z.md.
-Read AGENTS.md. Branch gpt-6-astra-pro-chromewebgpufix.
+Previous continuation archived at archive/continue-gpt-6.2-astra-ultra-astra_ultra_driver-wtruby-20261126T1022Z.md.
+Read AGENTS.md. Branch gpt-6.2-astra-ultra-chromewebgpufix, based on 9d94ae4.
 
 ## Latest source and isolated driver
 
@@ -14,7 +14,7 @@ DriverSHA=821fde629c446720f879c03c290bec0372cd7fc3ed0e06a7ca03e718ac5550d3
 ELFbuildID=01defa4db4bedfa745ea69d7560049da6c7756bd
 Build5.973s,stage2.932s; source/build/testing owners separate. Default/production
 Mesa untouched. DRI3 shared-fence repair is installed+verified (cube~59FPS).
-Two prior .bak files remain untracked and preserved. No r6 driver source exists.
+Two prior .bak files remain untracked and preserved.
 
 ## Actual r5 hardware result
 
@@ -41,11 +41,16 @@ pds_review approved the actual HTML diff. The new variant is not executed. It ne
 and mapped SHA. This follow-up checkpoint contains tests/docs only; driver
 C/header source hashes remain the r5 versions.
 
-The root coordinator is marked errored by automated possible-cybersecurity
-risk checking. No blocked action was repeated. This owner only prepared
-ordinary test-page source and evidence notes after that interruption; no new
-device work or runtime test began. Continue via a permitted ordinary API/X11
-test turn, not raw memory or KMS-memory capture/binary inspection.
+## R6 submission attribution
+
+R6 adds a diagnostic batch identifier and dispatch ordinal to the bounded
+G9P_PIPELOG record. A successful compute submission prints the same batch
+identifier, total dispatches, and a process-local submission ordinal. These
+are CPU-side records. Compare to independent per-case native completion
+counters to distinguish a job accepted by the kernel from one it retired.
+No driver command bytes or queue wait/signal behavior change. With logging
+disabled the new bookkeeping is inactive. Existing R5 device results remain
+the baseline. R6 has yet to be built and checked on the device.
 
 ## Semantic constraints and rejected shortcuts
 
