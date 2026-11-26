@@ -73,3 +73,23 @@ The r5 same-pass test placed empty last and passed; the game still timed out.
 Do not assume the interleaved case fails or that the later local64 dispatch
 belongs to the timed-out submission. Retain paired empty-last and no-empty
 controls only if needed to interpret this new position.
+
+## Sequential compute visibility
+
+Use `?dispatches=3&dependency=same-pass&repeats=8` and the paired
+`?dispatches=3&dependency=separate&repeats=8`. Writer 0 reads the uploaded
+input. Each later dispatch binds its predecessor's two-word GPU output as
+its read-only input, reads its length and last word, and writes a distinct
+two-word result. The expected word changes each round. Each destination is
+poisoned before submission. Neither form waits on the CPU between the three
+dispatches. All three outputs are copied only at the end and checked against
+their exact expected values after the final submitted-work fence.
+
+In the same-pass form, check for the R7 driver marker
+`g9p: compute dependency after batch`, link its batch to the successful
+compute submissions, and verify native retirement, no device loss, and all
+48 readback words across the eight rounds. The separate form exercises
+cross-submission visibility as an independent control. If the same-pass
+marker is absent, a passing page does not validate the changed Vulkan
+barrier branch. The ordinary independent-buffer cases preserve their old
+behavior when `dependency` is absent.
