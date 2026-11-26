@@ -189,6 +189,8 @@ struct pvr_sub_cmd_gfx {
    struct util_dynarray g9p_realigns;
    /* G9P: clears of targets the fragment program writes to memory (struct g9p_fill) */
    struct util_dynarray g9p_fills;
+   /* G9P: indirect draws' words to fill in when the job is submitted (struct g9p_indirect) */
+   struct util_dynarray g9p_indirects;
    /*
     * G9P multiview: where each draw that reads the view index names its vertex kick
     * (struct g9p_view_kick), and per view a copy of the control stream with those words

@@ -322,6 +322,24 @@ static inline void pvr_bo_free_bo(const struct pvr_device *const device,
    vk_free(&device->vk.alloc, ptr);
 }
 
+/*
+ * Apple G9P: transfers run on the CPU and find memory by device address
+ * (g9p_cpu_addr()). Driver BOs are sources too: vkCmdUpdateBuffer()'s data, an
+ * upload in the command buffer, was "no CPU mapping" and its copy skipped.
+ */
+static void
+pvr_bo_g9p_track(struct pvr_device *device, struct pvr_winsys_vma *vma, bool add)
+{
+   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) || !device->g9p_vmas.ready)
+      return;
+   simple_mtx_lock(&device->g9p_vmas.lock);
+   if (add)
+      util_dynarray_append_typed(&device->g9p_vmas.vmas, struct pvr_winsys_vma *, vma);
+   else
+      util_dynarray_delete_unordered(&device->g9p_vmas.vmas, struct pvr_winsys_vma *, vma);
+   simple_mtx_unlock(&device->g9p_vmas.lock);
+}
+
 VkResult pvr_bo_alloc_mirrored(struct pvr_device *device,
                                struct pvr_winsys_heap *heap,
                                uint64_t size,
@@ -427,6 +445,7 @@ VkResult pvr_bo_alloc_tagged(const char *tag,
    if (result != VK_SUCCESS)
       goto err_heap_free;
 
+   pvr_bo_g9p_track(device, pvr_bo->vma, true);
    pvr_bo_store_insert(device->bo_store, pvr_bo);
    *pvr_bo_out = pvr_bo;
    if (unlikely(device->bo_log))
@@ -539,6 +558,7 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
       pvr_bo_log_free(device, pvr_bo);
 
    pvr_bo_store_remove(device->bo_store, pvr_bo);
+   pvr_bo_g9p_track(device, pvr_bo->vma, false);
 
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);

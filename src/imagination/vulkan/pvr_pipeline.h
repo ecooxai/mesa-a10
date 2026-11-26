@@ -127,6 +127,8 @@ struct pvr_g9p_compute_state {
       unsigned set, binding;
    } buffers[40]; /* G9P_MAX_BUFFERS */
    unsigned num_regs;
+   /* registers r0-r31 the code names (bank 1); num_regs - 32 more are bank-0 homes when above 32 */
+   unsigned bank1_regs;
    bool uses_workgroup_id;
    unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
    unsigned shared_size;
@@ -188,6 +190,7 @@ struct pvr_g9p_graphics_state {
       unsigned set, binding, index;
       int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
       unsigned sampler_index;
+      unsigned plane; /* a YCbCr image's plane: its state at g9p_plane_state_offset() */
    } textures[16]; /* G9P_MAX_TEXTURES */
    /* the vertex shader's, and the size of its common store in dwords */
    unsigned vs_num_textures, vs_common_dwords;
@@ -213,6 +216,7 @@ struct pvr_g9p_graphics_state {
       unsigned set, binding, index;
       int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
       unsigned sampler_index;
+      unsigned plane;
    } vs_textures[16]; /* G9P_MAX_TEXTURES */
 };
 

@@ -137,6 +137,27 @@ row_offset(const struct surface *s, unsigned y)
    return (size_t)y * s->stride * s->bpp;
 }
 
+/*
+ * D32_SFLOAT_S8_UINT is two planes in one allocation, as the ZLS has it
+ * (g9p_ds_stencil_offset()): D32 first, S8 after it. A surface's view of one
+ * plane, unchanged for a surface that holds only that aspect.
+ */
+static struct surface
+ds_plane(const struct surface *s, bool depth)
+{
+   struct surface p = *s;
+
+   if (s->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+      p.bpp = depth ? 4 : 1;
+      if (!depth && s->stencil_offset)
+         p.base += s->stencil_offset;
+      else if (!depth)
+         p.base += (size_t)(s->twiddled ? util_next_power_of_two(s->width) : s->stride) *
+                   (s->twiddled ? util_next_power_of_two(s->height) : s->height) * 4;
+   }
+   return p;
+}
+
 static void
 fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
 {
@@ -145,6 +166,49 @@ fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
                              { cmd->scissor.extent.width * ms, cmd->scissor.extent.height * ms } };
    const VkRect2D *r = &scaled;
    uint8_t packed[16] = { 0 };
+
+   /*
+    * Depth/stencil: the formats have no RGBA pack function (a NULL call, which
+    * crashed Chromium's GPU process on ANGLE's depth clears). The value is
+    * clear_color[0].f for depth and clear_color[1].ui for stencil; with
+    * DSMERGE only the aspect PICKD names is written. D32F_S8 is two planes
+    * (ds_plane()); packed formats keep the other aspect, the zs pack
+    * functions merge into the texel.
+    */
+   if (util_format_is_depth_or_stencil(dst->format)) {
+      const bool merge = cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+      const bool do_depth = util_format_has_depth(util_format_description(dst->format)) &&
+                            (!merge || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD));
+      const bool do_stencil = util_format_has_stencil(util_format_description(dst->format)) &&
+                              (!merge || !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD));
+      const float z = CLAMP(cmd->clear_color[0].f, 0.0f, 1.0f);
+      const uint8_t s = cmd->clear_color[1].ui;
+
+      for (unsigned aspect = 0; aspect < 2; aspect++) {
+         const bool depth = aspect == 0;
+         struct surface p = *dst;
+
+         if (depth ? !do_depth : !do_stencil)
+            continue;
+         if (dst->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+            p = ds_plane(dst, depth);
+            p.format = depth ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT;
+         }
+         for (unsigned y = 0; y < r->extent.height; y++) {
+            uint8_t *row = p.base + row_offset(&p, r->offset.y + y);
+
+            for (unsigned x = 0; x < r->extent.width; x++) {
+               uint8_t *t = row + column_offset(&p, r->offset.x + x);
+
+               if (depth)
+                  util_format_pack_z_float(p.format, t, &z, 1);
+               else
+                  util_format_pack_s_8uint(p.format, t, &s, 1);
+            }
+         }
+      }
+      return;
+   }
 
    if (util_format_is_pure_integer(dst->format))
       util_format_pack_rgba(dst->format, packed, (const uint32_t[4]){ cmd->clear_color[0].ui,
@@ -173,26 +237,6 @@ fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
    free(cols);
 }
 
-/*
- * D32_SFLOAT_S8_UINT is two planes in one allocation, as the ZLS has it
- * (g9p_ds_stencil_offset()): D32 first, S8 after it. A surface's view of one
- * plane, unchanged for a surface that holds only that aspect.
- */
-static struct surface
-ds_plane(const struct surface *s, bool depth)
-{
-   struct surface p = *s;
-
-   if (s->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
-      p.bpp = depth ? 4 : 1;
-      if (!depth && s->stencil_offset)
-         p.base += s->stencil_offset;
-      else if (!depth)
-         p.base += (size_t)(s->twiddled ? util_next_power_of_two(s->width) : s->stride) *
-                   (s->twiddled ? util_next_power_of_two(s->height) : s->height) * 4;
-   }
-   return p;
-}
 
 /* One aspect: the format pack functions have no depth/stencil conversions */
 static void copy_samples(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst);

@@ -26,6 +26,8 @@
 #define G9P_BINDING_ELEMENT_SHIFT 8
 /* On a slot's binding: the buffer's size (the descriptor's dword 2), not its address */
 #define G9P_BINDING_SIZE (1u << 30)
+/* On a fragment shader's slot: the buffer's address (2 dwords), for loads at offsets not known at compile time */
+#define G9P_BINDING_ADDR (1u << 29)
 #define G9P_MAX_BUFFERS 40 /* 16 vertex bindings x address and stride, 4 capture buffers, uniforms */
 #define G9P_MAX_ATTRIBS 16
 /*
@@ -245,6 +247,7 @@ struct g9p_shader {
       unsigned set, binding, index;
       int sampler_set, sampler_binding;
       unsigned sampler_index;
+      unsigned plane; /* a multi-planar (YCbCr) image's plane, nir_tex_src_plane */
    } textures[G9P_MAX_TEXTURES];
 };
 

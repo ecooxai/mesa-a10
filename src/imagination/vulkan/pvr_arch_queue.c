@@ -651,6 +651,32 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       PVR_PER_ARCH(g9p_run_fills)(device, sub_cmd);
    }
 
+   if (util_dynarray_num_elements(&sub_cmd->g9p_indirects, char)) {
+      /* the arguments may come from earlier GPU work (Dawn validates them by a compute pass) */
+      const int64_t tw = os_time_get_nano();
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
+
+      if (wait) {
+         VkResult result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
+         struct vk_sync *s = queue->last_job_signal_sync[i];
+
+         if (s) {
+            VkResult result = vk_sync_wait(&device->vk, s, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+            if (result != VK_SUCCESS)
+               return result;
+         }
+      }
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g9p: wait indirect %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
+      PVR_PER_ARCH(g9p_patch_indirects)(device, sub_cmd);
+   }
+
    sub_cmd->job.g9p.oclqry_base = sub_cmd->query_pool ? sub_cmd->query_pool->result_buffer->dev_addr.addr : 0;
 
    {
@@ -692,6 +718,17 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
                            &sync);
    if (result != VK_SUCCESS)
       return result;
+
+   /* G9P_SKIP_COMPUTE (debug): compute jobs are signalled, not run */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SKIP_COMPUTE")) {
+      result = vk_sync_signal(&device->vk, sync, 0);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, sync);
+         return result;
+      }
+      pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
+      return VK_SUCCESS;
+   }
 
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,

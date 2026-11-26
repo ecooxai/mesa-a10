@@ -42,6 +42,8 @@ replay(const char *path)
       blob_reader_init(&reader, data, size);
       nir_shader *nir = nir_deserialize(mem_ctx, g9p_nir_options(), &reader);
 
+      if (getenv("G9P_REPLAY_NIR"))
+         nir_print_shader(nir, stdout);
       switch (args.stage) {
       case MESA_SHADER_VERTEX:
          ok = g9p_compile_vertex(nir, args.attribs, args.frag_coord_slot, args.point_coord, &out,
@@ -60,6 +62,22 @@ replay(const char *path)
       if (ok)
          printf(", %u bytes, %u registers", out.code_size, out.num_regs);
       printf("\n");
+      /* G9P_REPLAY_ARGS: the pipeline state the capture carries and what the shader uses */
+      if (getenv("G9P_REPLAY_ARGS") && args.stage == MESA_SHADER_FRAGMENT) {
+         for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
+            if (args.targets[t].present || args.targets[t].overflow)
+               printf("  target %u: output %d int %d float %d keep %d mask %#x overflow %d\n", t,
+                      args.targets[t].output, args.targets[t].integer, args.targets[t].is_float,
+                      args.targets[t].keep, args.targets[t].write_mask, args.targets[t].overflow);
+         printf("  blend %d coverage %d frag_coord_slot %d\n", args.has_blend, args.has_coverage,
+                args.frag_coord_slot);
+         if (ok)
+            printf("  buffers %u textures %u varyings %u outputs %u fs_runs %u discard %d depth %d "
+                   "derivs %d fbfetch %d native_blend %d frag_coord %d coverage %d\n",
+                   out.num_buffers, out.num_textures, out.num_varyings, out.num_outputs,
+                   out.num_fs_runs, out.uses_discard, out.writes_depth, out.uses_derivatives,
+                   out.uses_fbfetch, out.native_blend, out.uses_frag_coord, out.writes_coverage);
+      }
    }
    fclose(f);
    ralloc_free(mem_ctx);

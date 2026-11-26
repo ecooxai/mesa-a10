@@ -208,6 +208,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.g9p_realigns);
          util_dynarray_fini(&sub_cmd->gfx.g9p_fills);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_indirects);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
             pvr_bo_free(cmd_buffer->device, *bo);
@@ -3024,6 +3025,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_realigns = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_fills = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_indirects = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_kicks = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_bos = UTIL_DYNARRAY_INIT;
       memset(sub_cmd->gfx.g9p_view_stream, 0, sizeof(sub_cmd->gfx.g9p_view_stream));
@@ -4349,7 +4351,8 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 
    /* G5P: the pass's EXTERNAL -> subpass dependencies, before it begins (pvr_render_pass::ext_begin) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) && pass->ext_begin) {
+   if ((PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) ||
+        PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) && pass->ext_begin) {
       const VkDependencyInfo ext = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                      .pMemoryBarriers = &pass->ext_begin_barrier };
       PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &ext);
@@ -5186,7 +5189,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
          if (!iv)
             continue;
-         fprintf(stderr, " c%u img %p", i, (void *)iv->vk.image);
+         fprintf(stderr, " c%u img %p fmt %d", i, (void *)iv->vk.image, iv->vk.format);
          fprintf(stderr, " %ux%u x%u load %d store %d resolve %d%s", iv->vk.extent.width,
                  iv->vk.extent.height, iv->vk.image->samples, a->loadOp, a->storeOp,
                  a->resolveMode, rv ? (rv->vk.image->external_handle_types ? "->ext" : "->img") : "");
@@ -5195,7 +5198,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          const VkRenderingAttachmentInfo *a = pRenderingInfo->pDepthAttachment;
          VK_FROM_HANDLE(pvr_image_view, iv, a->imageView);
 
-         fprintf(stderr, " depth x%u load %d store %d resolve %d", iv->vk.image->samples,
+         fprintf(stderr, " depth fmt %d x%u load %d store %d resolve %d", iv->vk.format, iv->vk.image->samples,
                  a->loadOp, a->storeOp, a->resolveMode);
       }
       fprintf(stderr, "\n");
@@ -9897,6 +9900,58 @@ end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
+/*
+ * G9P indirect draws: one draw per command, with placeholder words the queue fills in
+ * from the arguments when the job is submitted (pvr_arch_g9p_patch_indirects())
+ */
+static void
+g9p_cmd_draw_indirect(struct pvr_cmd_buffer *cmd_buffer, struct pvr_buffer *buffer,
+                      VkDeviceSize offset, uint32_t count, uint32_t stride, bool indexed)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkResult result;
+
+   if (!state->gfx_pipeline || !count)
+      return;
+   result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
+   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+      struct g9p_indirect ind = {
+         .args = buffer->dev_addr.addr + offset + (uint64_t)i * stride,
+         .indexed = indexed,
+      };
+      struct pvr_g9p_draw draw = {
+         .count = 0,
+         .instances = 1,
+         .indirect = &ind,
+      };
+
+      if (indexed) {
+         const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+
+         if (!ib)
+            return;
+         ind.index_size = vk_index_type_to_bytes(state->index_buffer_binding.type);
+         ind.index_base = ib->dev_addr.addr + state->index_buffer_binding.offset;
+         draw.indexed = true;
+         draw.index_addr = ind.index_base;
+         draw.index_size = ind.index_size;
+      }
+      state->draw_state.base_instance = 0;
+      {
+         const int64_t g9p_t0 = os_time_get_nano();
+
+         result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
+         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         cmd_buffer->g9p_draw_count++;
+      }
+      if (result == VK_SUCCESS && ind.hdr)
+         util_dynarray_append_typed(&state->current_sub_cmd->gfx.g9p_indirects,
+                                    struct g9p_indirect, ind);
+   }
+   if (result != VK_SUCCESS)
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+}
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,
@@ -9919,6 +9974,10 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      g9p_cmd_draw_indirect(cmd_buffer, buffer, offset, drawCount, stride, true);
+      goto end_cmd_draw_indexed_indirect;
+   }
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -9963,6 +10022,10 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      g9p_cmd_draw_indirect(cmd_buffer, buffer, offset, drawCount, stride, false);
+      goto end_cmd_draw_indirect;
+   }
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -10231,7 +10294,8 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    /* G5P: the pass's subpass -> EXTERNAL dependencies, after it ended: a transfer or
     * draw after the pass that the pass declares it must precede (xapi-present V4, arr0:
     * a copy of the pass's colour read the memory before the render wrote it) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) && ended_pass->ext_end) {
+   if ((PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) ||
+        PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) && ended_pass->ext_end) {
       const VkDependencyInfo ext = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                      .pMemoryBarriers = &ended_pass->ext_end_barrier };
       PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &ext);
@@ -11056,6 +11120,15 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
          is_barrier_needed = false;
 
          if (!render_pass)
+            break;
+
+         /*
+          * G9P: no Rogue transparent object in its control stream (its VDM words are its
+          * own: the object's hung the geometry job). Fragment-to-fragment within a render
+          * is a subpass self-dependency, a shader reading its own attachments, which on
+          * G9P are tile reads (framebuffer fetch), in primitive order like its blending.
+          */
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p))
             break;
 
          assert(current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);

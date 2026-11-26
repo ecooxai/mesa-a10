@@ -13,6 +13,10 @@
 #include "hwdef/pvr_hw_utils.h"
 
 #include "util/ralloc.h"
+#include "util/blob.h"
+#include "util/os_time.h"
+#include "util/hash_table.h"
+#include "nir_serialize.h"
 
 #include "g9p_cdm.h"
 #include "g9p_compile.h"
@@ -51,6 +55,7 @@ PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device)
 
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
+   device->g9p_vmas.ready = true;
 
    for (unsigned i = 0; i < ARRAY_SIZE(empty); i++)
       empty[i] = 0xc000;
@@ -110,6 +115,7 @@ PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device)
    pvr_bo_suballoc_free(device->g9p.fence.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.kick.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.empty_kernel);
+   device->g9p_vmas.ready = false;
    util_dynarray_fini(&device->g9p_vmas.vmas);
    simple_mtx_destroy(&device->g9p_vmas.lock);
 }
@@ -136,12 +142,36 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
 
-   if (!g9p_compile_compute(nir, &shader, mem_ctx)) {
+   const int64_t g9p_t0 = os_time_get_nano();
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: compute start %p\n", (void *)state);
+   const bool compiled = g9p_compile_compute(nir, &shader, mem_ctx);
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: compute %p compile %" PRId64 " us%s\n", (void *)state,
+              (os_time_get_nano() - g9p_t0) / 1000, compiled ? "" : " FAILED");
+   if (!compiled) {
       if (capture)
          g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
       result = vk_errorf(device, VK_ERROR_UNKNOWN,
                          "G9P: shader not supported by the backend yet");
       goto out;
+   }
+
+   /* G9P_CAPTURE_REGS (any value): compiled compute shaders too; G9P_PIPELOG: their hash */
+   if (capture && getenv("G9P_CAPTURE_REGS"))
+      g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
+   if (getenv("G9P_PIPELOG")) {
+      struct blob blob;
+
+      blob_init(&blob);
+      nir_serialize(&blob, capture ? capture : nir, false);
+      fprintf(stderr, "g9p: compute pipeline %p cs %08x%s regs %u buffers %u shared %u local %ux%ux%u\n",
+              (void *)state, blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size),
+              capture ? "" : " (compiled nir)", shader.num_regs, shader.num_buffers,
+              shader.shared_size, shader.local_size[0], shader.local_size[1], shader.local_size[2]);
+      blob_finish(&blob);
    }
 
    result = pvr_gpu_upload_usc(device, shader.code, shader.code_size, 64,
@@ -155,6 +185,7 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
       state->buffers[i].binding = shader.buffers[i].binding;
    }
    state->num_regs = shader.num_regs;
+   state->bank1_regs = shader.a9_bank1_regs ? shader.a9_bank1_regs : MIN2(shader.num_regs, 32);
    state->uses_workgroup_id = shader.uses_workgroup_id;
    memcpy(state->local_size, shader.local_size, sizeof(state->local_size));
    state->shared_size = shader.shared_size;
@@ -294,6 +325,13 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     * -> word 2 (z; COMPUTE.md "y and z", Apple's EncodeComputePDSProgram)
     */
    g9p_pds_kick_data(kernel_data, usc_offset(device, state->shader_bo));
+   /*
+    * Homes (num_regs above 32): the DOUTU temps allocate bank 0, where the code parks values above r31
+    * (g9p_mov_to_high(), high_bank0), and the record's register field below bank 1, as on the A9
+    * (pvr_arch_g5p_compute.c)
+    */
+   if (state->num_regs > 32)
+      kernel_data[1] = 0x10 * DIV_ROUND_UP(state->num_regs, 8);
    kernel_data[2] = 0x80000000;
    kernel_data[4] = 0x10000002;
    kernel_data[5] = 0x90004001;
@@ -329,7 +367,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
                           bind.code_offset);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
-         G9P_CDM_KERNEL_REGS(state->num_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
+         G9P_CDM_KERNEL_REGS(state->bank1_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
          kernel.data_offset, kernel.code_offset, group_count[0], group_count[1],
          group_count[2], threads, tg_alloc);
