@@ -11156,14 +11156,20 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           */
          PVR_G5P_HOOK(compute_barrier)
          if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
-            /* The IDFWDF program below is Rogue USC. Finish the native
-             * G9P pass and order the next compute job through its fence.
+            /* The IDFWDF program below is Rogue USC. The G9P native
+             * fence records drain prior dispatches without terminating
+             * the stream; the next dispatch remains in the same job.
              */
-            is_barrier_needed = true;
-            const uint32_t batch = current_sub_cmd->compute.g9p_trace_id;
-            if (batch && batch <= 32)
-               fprintf(stderr, "g9p: compute dependency after batch %u dispatches %u\n",
-                       batch, current_sub_cmd->compute.g9p_trace_dispatch_count);
+            struct pvr_sub_cmd_compute *sub = &current_sub_cmd->compute;
+            pvr_arch_g9p_end_pass(cmd_buffer, sub);
+            result = pvr_csb_get_status(&sub->control_stream);
+            if (result != VK_SUCCESS) {
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+               return;
+            }
+            if (sub->g9p_trace_id && sub->g9p_trace_id <= 32)
+               fprintf(stderr, "g9p: compute dependency after batch %u dispatches %u native fence\n",
+                       sub->g9p_trace_id, sub->g9p_trace_dispatch_count);
             break;
          }
          /* Issue Data Fence, Wait for Data Fence (IDFWDF) makes the PDS wait
