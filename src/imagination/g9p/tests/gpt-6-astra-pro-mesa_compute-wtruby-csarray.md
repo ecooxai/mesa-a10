@@ -14,7 +14,7 @@ device loss. Retain window.__csarray, title and CASE/READBACK/RESULT console lin
 Use a50s host deadline; a page timeout cannot preempt a hung GPU process.
 
 Parameters: mode (table below), length1..2048(default1024), dispatches1..3(default1),
-repeats1..32(default1), empty=none|same-pass|separate(defaultnone),
+repeats1..32(default1), empty=none|same-pass|middle|separate(defaultnone),
 timeout_ms1000..45000(default25000). Inputs and outputs are distinct per dispatch.
 Every input word changes deterministically by index, dispatch and repeat. Every
 output word is poisoned with its expected complement, then copied back and
@@ -56,3 +56,20 @@ then logs FINAL_SUBMISSION and maps the exact readback. Retain the native CDM
 retirement/error trace as the completion authority. The r3 separate-empty run
 returned the writer readback successfully even while native empty job2 timed
 out; that historical page PASS is not a passing empty-dispatch result.
+
+## Interleaved empty dispatch (prepared after r5)
+
+`?dispatches=3&empty=middle` records writer0,writer1,empty,writer2 in one
+compute pass, matching the first four dispatches recorded for the real game.
+The normal writer pipeline is restored after the empty dispatch, and both
+bind groups are set again for the next writer. `emptyAfterWriter` is2 in the
+CASE report. With two writers it is1; one writer is rejected for middle mode.
+Exact poisoned readbacks and final queue completion are unchanged.
+
+The test source was independently reviewed by pds_review but has not been
+executed. Use the existing r5
+ICD and mapped SHA; this is a test-page-only change requiring no driver build.
+The r5 same-pass test placed empty last and passed; the game still timed out.
+Do not assume the interleaved case fails or that the later local64 dispatch
+belongs to the timed-out submission. Retain paired empty-last and no-empty
+controls only if needed to interpret this new position.

@@ -44,16 +44,20 @@
     if (!['runtime-last', 'runtime-first', 'fixed-last', 'fixed-first', 'length-only'].includes(mode))
       throw new Error(`Invalid mode: ${mode}`);
     const empty = query.get('empty') ?? 'none';
-    if (!['none', 'same-pass', 'separate'].includes(empty)) throw new Error(`Invalid empty: ${empty}`);
+    if (!['none', 'same-pass', 'middle', 'separate'].includes(empty)) throw new Error(`Invalid empty: ${empty}`);
     const inputWords = option('length', 1024, 1, 2048);
     const dispatches = option('dispatches', 1, 1, 3);
+    if (empty === 'middle' && dispatches < 2)
+      throw new Error('empty=middle requires at least two writer dispatches');
+    const emptyAfterWriter = empty === 'middle' ? Math.ceil(dispatches / 2) :
+      empty === 'same-pass' ? dispatches : null;
     const repeats = option('repeats', 1, 1, 32);
     const timeoutMs = option('timeout_ms', 25000, 1000, 45000);
     const fixed = mode.startsWith('fixed-');
     const last = mode.endsWith('-last');
     const lengthOnly = mode === 'length-only';
     const expectedSlots = fixed || lengthOnly ? 2 : 3;
-    report.case = {mode, empty, inputWords, inputBytes: inputWords * 4, dispatches,
+    report.case = {mode, empty, emptyAfterWriter, inputWords, inputBytes: inputWords * 4, dispatches,
       repeats, timeoutMs, outputWordsPerDispatch: 2, checkedWordsPerRound: dispatches * 2,
       expectedDriverBufferSlots: expectedSlots, expectedCommonDwords: 2 * expectedSlots + 1,
       workgroupSize: [1, 1, 1], dispatchWorkgroups: [1, 1, 1],
@@ -139,10 +143,16 @@ struct Output { words: array<u32, 2> }
       let encoder = device.createCommandEncoder();
       const pass = encoder.beginComputePass();
       pass.setPipeline(pipeline);
-      for (const entry of entries) {
+      for (let index = 0; index < entries.length; index++) {
+        const entry = entries[index];
         pass.setBindGroup(0, entry.inputGroup);
         pass.setBindGroup(1, entry.outputGroup);
         pass.dispatchWorkgroups(1);
+        if (empty === 'middle' && index + 1 === emptyAfterWriter) {
+          pass.setPipeline(emptyPipeline);
+          pass.dispatchWorkgroups(1);
+          pass.setPipeline(pipeline);
+        }
       }
       if (empty === 'same-pass') {
         pass.setPipeline(emptyPipeline);

@@ -1,9 +1,10 @@
-# A10 DMA-only binding task minimum — r5 candidate
+# A10 DMA-only binding task minimum — r5
 
 Updated2026-11-26 by GPT-6 Astra Pro / compute_pds_fix through wtruby.
 Task score45/100. Independent pds_review approved both source hunks and upload/K0 consistency.
-Build and hardware validation remain pending. This is an allocation-boundary
-candidate with unchanged shader semantics, not a proven cause or fix.
+The focused hardware cases below passed; the actual game remains unresolved.
+The minimum is a measured correction for those empty cases. Its general
+hardware allocation rationale remains unproven.
 
 ## Prior evidence and limits
 
@@ -63,3 +64,28 @@ resolve cleanly with exact poisoned readback and without device-lost/error.
 A failed empty case does not authorize masking or globally dropping work.
 Only after these gates pass should the actual game be assessed for real
 visible completed frames and>=15FPS, including final normal-cache behavior.
+
+## Independent r5 outcome
+
+Authoritative report:
+`../webgpu/test-artifacts/gpt-6.2-sol-test_r5-chromium-20261126/RESULT.md`.
+Source49fd7142f2c8a6b6aff26cd4d406cf4bcbcdc005; driverSHA
+821fde629c446720f879c03c290bec0372cd7fc3ed0e06a7ca03e718ac5550d3.
+Same-pass three-writers/empty-last, no-empty, separate-empty and16repeated
+separate cases all passed exact poisoned output and final WebGPU completion.
+Completed/submitted native jobs were1/1,1/1,2/2 and32/32, with zero new faults.
+The canonical-entrypoint text marker and bind8DWORD/K0=4 were observed.
+These establish the focused correction; they do not prove a universal hardware
+allocation rule or game success. No shader omission is necessary for this fix.
+
+The actual game still timed out its first compute job after roughly six
+one-second pending samples and reported device loss. Its first four logged
+dispatches are writer,writer,empty,writer; a later local64/six-slot dispatch
+is logged near the submission boundary but not proven part of that job.
+Only the loading cover is visible; gameplay>=15FPS remains unverified.
+
+Source-only next discriminator: the csarray page now supports
+`?dispatches=3&empty=middle` with the exact interleaved order. This new variant
+has not been run. No additional device test or dispatch omission was begun.
+The coordinating turn was marked errored by automated safety checking;
+blocked/invasive actions were not repeated. Existing r5 test cleanup completed.
