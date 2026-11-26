@@ -60,3 +60,6 @@ to the following directories, instead refer the user to the linked page:
 - Empty-compute framing changes require both an instruction-free NIR body and
   zero emitted body words. Preserve dispatch/barrier/fence behavior and keep
   A9 handling separate; see the compute_pds_fix empty-regression notes.
+- For the current empty-dispatch allocation experiment, prove the strict compiler
+  path with its G9P_PIPELOG text marker and ordinary API completion. Keep source,
+  immutable build provenance and hardware validation status distinct.

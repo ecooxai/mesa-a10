@@ -4425,6 +4425,8 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
     */
    if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9 &&
        !body_n && is_empty(&impl->body)) {
+      if (getenv("G9P_PIPELOG"))
+         fprintf(stderr, "g9p: compute selected canonical empty-entrypoint frame\n");
       g9p_end(ctx->c);
       return !ctx->c->error || g9p_fail(ctx->out, "%s", ctx->c->error);
    }

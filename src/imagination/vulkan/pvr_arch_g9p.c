@@ -308,7 +308,12 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                      k == n ? G9P_PDS_END : 0);
    }
    bind_code[nc++] = g9p_pds_halt();
-   bind_dwords = ALIGN_POT(ctrl0 + n + 1, 4);
+   /*
+    * Reserve at least two 16-byte blocks for a DMA-only binding task. This
+    * avoids a zero data-size field without changing its DOUTD operands;
+    * bind_data is zero-initialized, including the unused second block.
+    */
+   bind_dwords = MAX2(ALIGN_POT(ctrl0 + n + 1, 4), 8);
 
    result = pvr_arch_cmd_buffer_upload_pds(cmd_buffer, bind_data, bind_dwords,
                                            ROGUE_CDMCTRL_KERNEL1_DATA_ADDR_ALIGNMENT,

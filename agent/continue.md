@@ -1,76 +1,57 @@
 # iPad 6 Chromium GPU repair — continuation
 
 Updated2026-11-26 by GPT-6 Astra Pro / compute_pds_fix through wtruby.
-User deadline2026-11-26 11:17UTC. Current honest task score45/100.
-Previous continuation is archived as `archive/continue-gpt-6-astra-pro-compute_pds_fix-wtruby-20261126T093018Z.md`.
+Overall task start2026-11-26 08:17UTC; hard stop2026-11-26 11:17UTC.
+Task score45/100. Read AGENTS.md.
+Previous continuation archived at archive/continue-gpt-6-astra-pro-compute_pds_fix-wtruby-20261126T093932Z.md.
+Branch gpt-6-astra-pro-chromewebgpufix, r4 checkpoint3e1abe4d59e7cc0b51871a96ced2738f4a1ff440.
 
-## Ownership
+## Ownership and state
 
-Read AGENTS.md. Continue on gpt-6-astra-pro-chromewebgpufix, baselineb303f55.
-Source,build and hardware-test ownership remain separate. This owner edited
-only userspace compiler source and focused tests/docs. No builds, runtime
-tests, kernel work, device configuration or driver installation were done.
-Preserve both .bak-20261125-pre-omnibox files. Do not overwrite any immutable
-revision. The focused r4 checkpoint commit records hardware validation pending and
-carries the required Generated-by: LLM trailer; the build owner must record
-its exact commit and ELF build-ID.
+Source owner edits only userspace source/tests/docs; separate owners build
+and test. No source-owner builds,device work or runtime tests. Preserve two
+pre-existing .bak files and all immutable revision artifacts. Every commit
+requires Generated-by: LLM.
 
-## Established state
+Production/default Mesa remains untouched; revisions are isolated staging
+artifacts. The separate DRI3 shared-fence repair is installed and verified
+(cube roughly59FPS), but game
+still fails on empty compute. r3 common-allocation experiment did not fix
+nine-slot or empty failures and was removed from r4. r4 has strict A10
+empty-entrypoint canonical framing; fresh r4 no-empty writers pass but all
+empty cases and game still fault per tester. Canonical executable bytes were
+not verified; saved host-replay summary only identifies the rebuilt binary.
+The r4 test turn was interrupted by automated safety checking. Do not repeat
+blocked inspection. Next tests use ordinary API completion and X11 screenshots,
+without raw memory or KMS-memory capture.
 
-Native Xorg DRI3 shared-fence fix by its separate owner: Vulkan cube roughly
-59FPS. Actual game still faults on compute and does not meet15FPS. r1 packs
-fragment descriptors and bounds their PDS DMAs; that is not an established
-game fix. r2 adds bounded compute tracing. r3 adds explicit common-store
-allocation to binding records; it did not fix nine-slot or empty-dispatch
-faults. Immutable r3 ICD=/opt/gpt-6-astra-pro-chromewebgpufix/r3/icd.json,
-SHA=f8cce449dcbc074d07175775f5f6851bcd6227a21fe20c9af89606315ed18263.
+## Current r5 candidate — reviewed, pending build/hardware test
 
-Fresh r3 hardware evidence isolates the empty local1 dispatch: one and three
-array-length writers pass, but empty appended in the same pass or submitted
-separately faults. An unrelated one-output writer passes and the following
-empty job2 faults. Known r2 local64 controls pass at1/2/8 groups;8slots pass
-and9slots fault. All authoritative native logs are in
-../webgpu/test-artifacts/gpt-6.2-sol-test_r3-chromium-20261126/.
+Only behavioral change from r4: bind_dwords becomes
+MAX2(ALIGN_POT(ctrl0+n+1,4),8). This changes no-binding DMA-only task data
+from4 to8DWORDs, with zero padding; same constants,source,count,DOUTD,
+allocations,dispatch dimensions and synchronization. All n>=1 unchanged.
+Expected empty bindK0 becomes4, kernelK0 stays0x2107,temps0x10. This is an
+unproven allocation-boundary candidate, not an established hardware rule.
 
-## Current r4 source candidate
+The strict compute empty-entrypoint gate adds one G9P_PIPELOG-only marker:
+'g9p: compute selected canonical empty-entrypoint frame'. This lets ordinary
+text logging prove path selection without binary inspection.
 
-The unsuccessful r3 common-block macro,assertion,calculation and bindingK0
-addition have been removed from source at root request. r4 behavior is r1/r2
-plus the strict empty-entrypoint compiler correction; r3 artifacts remain
-untouched. Expected r4 empty bindK0=0, kernelK0=0x2107,temps=0x10.
+Detailed evidence/review/test contract:
+src/imagination/g9p/tests/gpt-6-astra-pro-compute_pds_fix-wtruby-pds-minimum.md.
+Peer pds_review approved the two source hunks and matching upload/K0 sizing.
+The r5 provenance checkpoint states hardware validation pending. Do not mutate
+any staged r4 driver. No ninth-slot fix is claimed.
 
-`g9p_compile.c:generate()` now emits existing canonical g9p_end() for a proven
-empty A10 compute entrypoint only: compute && !out->a9 && body_n==0 &&
-is_empty(&impl->body). This drops useless prologue/mask framing while keeping
-the actual binding DMA,dispatch,allocations,dimensions,barriers and fences.
-No PDS-size/register-allocation change: existing countS0,minimum8-register
-allocation and DOUTU temps0x10 were verified in source and r3 logs. No hardware
-mask hazard is claimed. A9,graphics and nonempty compute are unaffected.
+## Provenance and next gate
 
-Full rationale and next-test contract:
-src/imagination/g9p/tests/gpt-6-astra-pro-compute_pds_fix-wtruby-empty.md.
-Independent pds_review approved the exact gate,diff and metadata return path.
-This candidate has not been built or validated on hardware by its source owner.
+pvr cache UUID derives from the ICD ELF build-ID; Zink includes Vulkan's
+pipelineCacheUUID in its namespace. Git SHA itself is driverInfo text, not
+the direct UUID input. Full chain is in the existing empty-entrypoint notes.
+First r5 proof uses fresh profile/caches disabled and exact mapped .so SHA;
+final actual-game>=15FPS proof must also use normal-cache behavior.
 
-The focused csarray page explicitly awaits final queue completion and logs
-FINAL_SUBMISSION before mapping outputs. Native retirement remains required:
-the historical r3 separate-empty page returned writer readback while job2
-faulted. Never count a page PASS alone as proof of empty-job completion.
-
-## Next steps
-
-1. Fresh build owner stages immutable r4 with timing/RSS/SHA and1s telemetry.
-2. Replay exact CS-fe7b841d and CS-0cb1c0af captures; empty should become the
-   canonical128byte kernel; nonempty array writer should be byte-identical.
-3. Fresh GPT-6.2 Sol high test owner validates same-pass and separate-empty
-   cases with exact readbacks,native completed-job counters and no errors.
-4. Only after success, try actual game as tablet on physical:0 with screen
-   awake and mapped library SHA verified. Require visible frames and>=15FPS.
-5. If empty still faults, inspect PDS/launch; do not claim framing fix or
-   expand shader skipping. Nine-slot boundary is independently unresolved.
-
-Cache provenance: pvr reads the ICD ELF build-ID, zero-pads it to32bytes, and
-hashes it with device_uuid and "cache" for pipelineCacheUUID. Zink includes
-that Vulkan UUID in its own cache namespace. Git SHA is driverInfo text, not
-the direct UUID input. Detailed source chain is in the r4 rationale above.
-First r4 test disables caches; final normal-cache game behavior is required.
+Use the current csarray page: final onSubmittedWorkDone and exact poisoned
+readback precede PASS. The historical r3 page PASS was insufficient while
+empty job2 faulted. Ordinary API completion and errors must be checked.
