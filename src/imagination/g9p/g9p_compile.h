@@ -57,9 +57,17 @@
 #define G9P_VS_UNIFORM_LIMIT 256
 #define G9P_FS_BUF_DWORDS 512
 #define G9P_MAX_FS_RUNS 64
-/* The DMAs a fragment shader's textures take: three each, or one table for many */
-#define G9P_FS_TEXTURE_TABLE_FROM 9
-#define G9P_FS_TEXTURE_DMAS(n) ((n) >= G9P_FS_TEXTURE_TABLE_FROM ? 1u : 3u * (n))
+/*
+ * A PDS task has 128 constant dwords. Each DMA uses a source address (two
+ * dwords) and a control word. A larger PDS data allocation does not enlarge
+ * the constant register bank: operands >= 128 address PDS temporaries.
+ * Keep textures in one descriptor table so many fragment buffer bindings do
+ * not exhaust the DOUT source registers. Buffer contents still DMA directly
+ * from their GPU addresses; no CPU readback or visibility change is needed.
+ */
+#define G9P_FS_MAX_DMAS (128u / 3u)
+#define G9P_FS_TEXTURE_TABLE_FROM 1
+#define G9P_FS_TEXTURE_DMAS(n) ((n) ? 1u : 0u)
 
 static inline unsigned
 g9p_tex_state(unsigned base, unsigned t)

@@ -1,0 +1,58 @@
+# Captured game compute-array readback regression
+
+This standalone page reproduces the semantic shape of precompile capture
+CS-0cb1c0af: local1, one runtime readonly SSBO in set0/binding0 and one fixed
+2word output SSBO in set1/binding0. It writes arrayLength(input), then
+input[min(1023,arrayLength(input)-1)]. Preserve these explicit resource groups
+when comparing observed compiler slots. This is diagnostic test code; no driver
+or game shader is replaced.
+
+Serve on localhost and run with the exact isolated ICD as tablet on Xorg :0,
+G9P_PIPELOG=1 and no G9P_SYNC/stubs/caps. Verify mapped .so SHA, record1s CPU/RAM,
+GPU counters/frequency and new kernel errors, and stop on a firmware error or
+device loss. Retain window.__csarray, title and CASE/READBACK/RESULT console lines.
+Use a50s host deadline; a page timeout cannot preempt a hung GPU process.
+
+Parameters: mode (table below), length1..2048(default1024), dispatches1..3(default1),
+repeats1..32(default1), empty=none|same-pass|separate(defaultnone),
+timeout_ms1000..45000(default25000). Inputs and outputs are distinct per dispatch.
+Every input word changes deterministically by index, dispatch and repeat. Every
+output word is poisoned with its expected complement, then copied back and
+checked exactly. A stale, skipped or partially executed dispatch cannot pass.
+All arrays are small: at most8KiB per input,2words per output,3dispatches.
+
+| mode | Input declaration | Output word0 | Output word1 | Isolates |
+| --- | --- | --- | --- | --- |
+| runtime-last | Runtime array | arrayLength | input[min(1023,length-1)] | Exact captured shape |
+| runtime-first | Runtime array | arrayLength | input[0] | Size query plus first memory access |
+| length-only | Runtime array | arrayLength | 0x13579bdf | Descriptor size without storage load |
+| fixed-last | Fixed array of length words | Constant length | input[min(1023,length-1)] | Same last access without size query |
+| fixed-first | Fixed array of length words | Constant length | input[0] | Simplest real compute SSBO read |
+
+The expected driver slot counts are3 for runtime-last/runtime-first and2 for
+fixed controls/length-only, but the trace is authoritative. Runtime modes may
+share descriptor-size slots with robustness lowering. The length-only mode may
+omit the unused input address while retaining its size slot.
+
+Suggested cases start with ?mode=fixed-first then fixed-last, length-only,
+runtime-first and runtime-last. For the exact shape compare length1,16,1024
+and2048 only as needed. A larger allocated buffer does not license an out of
+bounds access: both GPU and CPU select min(1023,length-1), and length is nonzero.
+
+`dispatches=3` puts three writes with separate exact outputs in one compute pass.
+Add `empty=same-pass` to append the actual game's empty local1/no-resource shader
+shape in that pass, making three writer dispatches plus one empty dispatch.
+`empty=separate` is a control that awaits the entire writer batch, logs
+FIRST_SUBMISSION, then submits the empty pipeline and output copies separately.
+All readbacks occur only after the empty tail retires. Empty pipeline resources
+and actual submission/dispatch traces must be retained to confirm the intended
+hardware sequence. First test isolated runtime-last before attributing failure
+to batch ordering.
+
+## Empty-dispatch completion evidence
+
+The page now awaits `queue.onSubmittedWorkDone()` after its final submission,
+then logs FINAL_SUBMISSION and maps the exact readback. Retain the native CDM
+retirement/error trace as the completion authority. The r3 separate-empty run
+returned the writer readback successfully even while native empty job2 timed
+out; that historical page PASS is not a passing empty-dispatch result.

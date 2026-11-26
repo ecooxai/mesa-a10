@@ -37,3 +37,26 @@ to the following directories, instead refer the user to the linked page:
 * [`src/panfrost`](docs/drivers/panfrost.rst)
 * [`src/gallium/drivers/panfrost`](docs/drivers/panfrost.rst)
 * [`src/imagination`](src/imagination/README.md#contribution-policy)
+
+## iPad 6 Chromium repair workflow
+
+- Task branch: `gpt-6-astra-pro-chromewebgpufix`; baseline is `b303f55`.
+- Device access is through the ruby host to `root@192.168.1.7`. Application
+  tests run as `tablet`, using the real Xorg display `:0`, never as root.
+- Use a new GPT-6.2 Sol agent at high reasoning for each test pass. Keep source
+  edits, builds/deployment, and device tests under separate owners.
+- Wake the existing session through `xset s reset`; confirm active scanout and
+  backlight before interpreting screenshots. The desktop can sleep while SSH works.
+- Stage each driver revision under a separate `/opt/gpt-6-astra-pro-chromewebgpufix/`
+  directory and select its ICD only for test processes until it passes on hardware.
+- Sample CPU, RAM, GPU completed jobs, and GPU frequency once per second.
+  `apple_jobs busy_ns` is not a reliable one-second GPU utilization percentage.
+- Never use shader stubs, loop caps, or software rendering to claim game success.
+  `G9P_SYNC` is for diagnosis only, and is unset for performance measurements.
+- Keep raw logs and images outside this source checkout in
+  `../webgpu/test-artifacts/`. Continue from `agent/continue.md`.
+- G9P capture hashes use precompile NIR when G9P_CAPTURE is set; without it,
+  PIPELOG hashes compiled NIR. Preserve capture/driver/cache provenance.
+- Empty-compute framing changes require both an instruction-free NIR body and
+  zero emitted body words. Preserve dispatch/barrier/fence behavior and keep
+  A9 handling separate; see the compute_pds_fix empty-regression notes.

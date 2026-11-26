@@ -14,6 +14,7 @@
 
 #include "util/ralloc.h"
 #include "util/blob.h"
+#include "util/u_atomic.h"
 #include "util/os_time.h"
 #include "util/hash_table.h"
 #include "nir_serialize.h"
@@ -371,6 +372,20 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
          kernel.data_offset, kernel.code_offset, group_count[0], group_count[1],
          group_count[2], threads, tg_alloc);
+
+      /* Bounded trace: shader identity above, exact first dispatch resources here. */
+      static uint32_t trace_dispatches;
+      if (getenv("G9P_PIPELOG") && p_atomic_inc_return(&trace_dispatches) <= 32)
+         fprintf(stderr,
+                 "g9p: compute dispatch device %p pipeline %p groups %ux%ux%u "
+                 "local %ux%ux%u regs %u bank1 %u buffers %u common_dwords %u "
+                 "shared %u tg_alloc %u bind_pds_dwords %u bind_k0 %08x "
+                 "kernel_k0 %08x kernel_temps %08x\n",
+                 (void *)device, (void *)state, group_count[0], group_count[1],
+                 group_count[2], state->local_size[0], state->local_size[1],
+                 state->local_size[2], state->num_regs, state->bank1_regs, n,
+                 2 * n + 1, state->shared_size, tg_alloc, bind_dwords,
+                 bind_rec.w[0], kernel_rec.w[0], kernel_data[1]);
 
       pvr_csb_set_relocation_mark(csb);
       emit_record(csb, &bind_rec);

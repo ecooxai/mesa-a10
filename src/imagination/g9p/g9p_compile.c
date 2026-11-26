@@ -4415,6 +4415,19 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    if (ctx->c->error) return g9p_fail(ctx->out, "%s", ctx->c->error);
    body_n = ctx->c->n;
    G9P_A9_SET_BODYLESS(ctx, body_n);
+   /*
+    * An instruction-free A10 compute entrypoint needs no lane mask or stack.
+    * Emit the canonical jump to an aligned END used by Apple's empty kernel
+    * and g9p_usc_empty_kernel(). Require both empty NIR and empty emitted code:
+    * no-resource shaders may still contain barriers or other side effects.
+    * The command encoder still emits the dispatch and its ordinary fences.
+    * Keep the A9's separately established bodyless launch policy unchanged.
+    */
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9 &&
+       !body_n && is_empty(&impl->body)) {
+      g9p_end(ctx->c);
+      return !ctx->c->error || g9p_fail(ctx->out, "%s", ctx->c->error);
+   }
    body = malloc(body_n * sizeof(uint16_t) + 1);
    if (!body)
       return g9p_fail(ctx->out, "allocation failure framing program code");
@@ -5934,11 +5947,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    /*
     * Buffers over the uniform operands' 512 dwords: only the dwords it reads, in as few runs
     * as fit: one for each buffer's reads, split at its widest gaps until they fit. Each run
-    * is a DMA of the texture and uniform program, whose data is at most 63 units of 16 bytes
-    * (3 dwords a DMA; G9P_FS_TEXTURE_DMAS() for the textures): too many hang the fragment job.
+    * is a DMA of the texture and uniform program. Its operands address only 128 constant
+    * dwords (3 dwords a DMA; G9P_FS_TEXTURE_DMAS() for the textures), even though the
+    * PDS allocation field can describe more data. Larger operands select temporary
+    * registers and can hang the fragment job.
     */
    if (stage == MESA_SHADER_FRAGMENT) {
-      const unsigned max_runs = MIN2(G9P_MAX_FS_RUNS, 84 - G9P_FS_TEXTURE_DMAS(out->num_textures));
+      const unsigned max_runs = MIN2(G9P_MAX_FS_RUNS, G9P_FS_MAX_DMAS - G9P_FS_TEXTURE_DMAS(out->num_textures));
       unsigned total = g9p_fs_buf_base(out->num_textures);
 
       for (unsigned k = 0; k < out->num_buffers; k++)

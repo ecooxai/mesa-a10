@@ -1,0 +1,200 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>RUN csarray</title>
+<style>body{font:15px monospace;background:#e6f3ff;color:#10263a;margin:24px}pre{white-space:pre-wrap}</style>
+<h1>G9P exact storage-array readback</h1>
+<p>Reproduces the first captured game compute shader. Every output is poisoned, copied back and checked exactly.</p>
+<pre id="log"></pre>
+<script>
+'use strict';
+(() => {
+  const query = new URLSearchParams(location.search);
+  const report = window.__csarray = {status: 'RUN', case: null, rounds: [], errors: []};
+  const started = performance.now();
+  const allocations = [];
+  let device, stopTimer, rejectAbort;
+  let ended = false;
+  const abort = new Promise((_, reject) => { rejectAbort = reject; });
+  const log = message => {
+    console.log(message);
+    document.getElementById('log').append(document.createTextNode(message + '\n'));
+  };
+  const option = (name, fallback, minimum, maximum) => {
+    const value = query.get(name) ?? String(fallback);
+    if (!/^\d+$/.test(value) || Number(value) < minimum || Number(value) > maximum)
+      throw new Error(`Invalid ${name}: ${value}; range ${minimum}..${maximum}`);
+    return Number(value);
+  };
+  const fail = error => {
+    if (!ended) rejectAbort(error instanceof Error ? error : new Error(String(error)));
+  };
+  const ensureActive = () => {
+    if (ended) {
+      if (device) device.destroy();
+      throw new Error('Case already ended');
+    }
+  };
+  const buffer = descriptor => {
+    const result = device.createBuffer(descriptor);
+    allocations.push(result);
+    return result;
+  };
+  async function run() {
+    const mode = query.get('mode') ?? 'runtime-last';
+    if (!['runtime-last', 'runtime-first', 'fixed-last', 'fixed-first', 'length-only'].includes(mode))
+      throw new Error(`Invalid mode: ${mode}`);
+    const empty = query.get('empty') ?? 'none';
+    if (!['none', 'same-pass', 'separate'].includes(empty)) throw new Error(`Invalid empty: ${empty}`);
+    const inputWords = option('length', 1024, 1, 2048);
+    const dispatches = option('dispatches', 1, 1, 3);
+    const repeats = option('repeats', 1, 1, 32);
+    const timeoutMs = option('timeout_ms', 25000, 1000, 45000);
+    const fixed = mode.startsWith('fixed-');
+    const last = mode.endsWith('-last');
+    const lengthOnly = mode === 'length-only';
+    const expectedSlots = fixed || lengthOnly ? 2 : 3;
+    report.case = {mode, empty, inputWords, inputBytes: inputWords * 4, dispatches,
+      repeats, timeoutMs, outputWordsPerDispatch: 2, checkedWordsPerRound: dispatches * 2,
+      expectedDriverBufferSlots: expectedSlots, expectedCommonDwords: 2 * expectedSlots + 1,
+      workgroupSize: [1, 1, 1], dispatchWorkgroups: [1, 1, 1],
+      submissionsPerRound: empty === 'separate' ? 2 : 1};
+    log('CASE ' + JSON.stringify(report.case));
+    log('Compare actual PIPELOG slots; compiler resource counts, not expectations, are authoritative.');
+    stopTimer = setTimeout(() => fail(new Error(`TIMEOUT after ${timeoutMs} ms`)), timeoutMs);
+    if (!navigator.gpu) throw new Error('WebGPU unavailable');
+    const adapter = await navigator.gpu.requestAdapter({featureLevel: 'compatibility'});
+    ensureActive();
+    if (!adapter) throw new Error('No compatibility adapter');
+    const info = adapter.info;
+    report.adapter = info ? {vendor: info.vendor, architecture: info.architecture,
+      device: info.device, description: info.description} : {};
+    if (adapter.limits.maxStorageBuffersPerShaderStage < 2 || adapter.limits.maxBindGroups < 2)
+      throw new Error('Adapter does not support the two-storage-buffer test');
+    log('ADAPTER ' + JSON.stringify(report.adapter));
+    device = await adapter.requestDevice();
+    ensureActive();
+    device.lost.then(info => fail(new Error(`DEVICE_LOST ${info.reason}: ${info.message}`)));
+    device.addEventListener('uncapturederror', event => {
+      report.errors.push(event.error.message);
+      fail(new Error('UNCAPTURED ' + event.error.message));
+    });
+    const sourceArray = fixed ? `array<u32, ${inputWords}>` : 'array<u32>';
+    const lengthExpr = fixed ? `${inputWords}u` : 'arrayLength(&src.words)';
+    const indexExpr = last ? 'min(1023u, n - 1u)' : '0u';
+    const valueExpr = lengthOnly ? '0x13579bdfu' : `src.words[${indexExpr}]`;
+    const code = `
+struct Input { words: ${sourceArray} }
+struct Output { words: array<u32, 2> }
+@group(0) @binding(0) var<storage, read> src: Input;
+@group(1) @binding(0) var<storage, read_write> dst: Output;
+@compute @workgroup_size(1) fn main() {
+  let n = ${lengthExpr};
+  dst.words[0] = n;
+  dst.words[1] = ${valueExpr};
+}`;
+    const module = device.createShaderModule({label: `csarray-${mode}`, code});
+    const compilation = await module.getCompilationInfo();
+    ensureActive();
+    for (const message of compilation.messages) log(`WGSL ${message.type}: ${message.message}`);
+    if (compilation.messages.some(message => message.type === 'error'))
+      throw new Error('WGSL compilation failed');
+    const pipeline = await device.createComputePipelineAsync({layout: 'auto',
+      compute: {module, entryPoint: 'main'}});
+    ensureActive();
+    let emptyPipeline;
+    if (empty !== 'none') {
+      const emptyModule = device.createShaderModule({label: 'csarray-empty-local1',
+        code: '@compute @workgroup_size(1) fn main() {}'});
+      emptyPipeline = await device.createComputePipelineAsync({layout: 'auto',
+        compute: {module: emptyModule, entryPoint: 'main'}});
+      ensureActive();
+    }
+    const entries = Array.from({length: dispatches}, (_, index) => {
+      const input = buffer({label: `input-${index}`, size: inputWords * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+      const output = buffer({label: `output-${index}`, size: 8,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+      const inputGroup = device.createBindGroup({layout: pipeline.getBindGroupLayout(0),
+        entries: [{binding: 0, resource: {buffer: input}}]});
+      const outputGroup = device.createBindGroup({layout: pipeline.getBindGroupLayout(1),
+        entries: [{binding: 0, resource: {buffer: output}}]});
+      return {input, output, inputGroup, outputGroup};
+    });
+    const readback = buffer({label: 'csarray-readback', size: dispatches * 8,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    for (let round = 0; round < repeats; round++) {
+      ensureActive();
+      const roundStart = performance.now();
+      const expected = new Uint32Array(dispatches * 2);
+      for (let index = 0; index < dispatches; index++) {
+        const data = Uint32Array.from({length: inputWords}, (_, word) =>
+          (Math.imul(0x9e3779b9, word + 1) ^ Math.imul(0x1234567, round + 1) ^
+            Math.imul(0x10203, index + 1)) >>> 0);
+        expected[2 * index] = inputWords;
+        expected[2 * index + 1] = lengthOnly ? 0x13579bdf : data[last ? Math.min(1023, inputWords - 1) : 0];
+        device.queue.writeBuffer(entries[index].input, 0, data);
+        device.queue.writeBuffer(entries[index].output, 0,
+          expected.slice(index * 2, index * 2 + 2).map(value => ~value));
+      }
+      let encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      for (const entry of entries) {
+        pass.setBindGroup(0, entry.inputGroup);
+        pass.setBindGroup(1, entry.outputGroup);
+        pass.dispatchWorkgroups(1);
+      }
+      if (empty === 'same-pass') {
+        pass.setPipeline(emptyPipeline);
+        pass.dispatchWorkgroups(1);
+      }
+      pass.end();
+      let firstSubmissionDurationMs = null;
+      if (empty === 'separate') {
+        device.queue.submit([encoder.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        ensureActive();
+        firstSubmissionDurationMs = Math.round((performance.now() - roundStart) * 1000) / 1000;
+        log('FIRST_SUBMISSION ' + JSON.stringify({round, durationMs: firstSubmissionDurationMs}));
+        encoder = device.createCommandEncoder();
+        const emptyPass = encoder.beginComputePass();
+        emptyPass.setPipeline(emptyPipeline);
+        emptyPass.dispatchWorkgroups(1);
+        emptyPass.end();
+      }
+      for (let index = 0; index < dispatches; index++)
+        encoder.copyBufferToBuffer(entries[index].output, 0, readback, index * 8, 8);
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      ensureActive();
+      log('FINAL_SUBMISSION ' + JSON.stringify({round, empty}));
+      await readback.mapAsync(GPUMapMode.READ);
+      ensureActive();
+      const actual = new Uint32Array(readback.getMappedRange());
+      const mismatches = [];
+      for (let index = 0; index < expected.length; index++)
+        if (actual[index] !== expected[index])
+          mismatches.push({index, actual: actual[index], expected: expected[index]});
+      readback.unmap();
+      const result = {round, firstSubmissionDurationMs, checkedWords: expected.length,
+        mismatches: mismatches.length, firstMismatch: mismatches[0] ?? null,
+        durationMs: Math.round((performance.now() - roundStart) * 1000) / 1000};
+      report.rounds.push(result);
+      log('READBACK ' + JSON.stringify(result));
+      if (mismatches.length) throw new Error(`Readback mismatch in round ${round}`);
+    }
+  }
+  Promise.race([run(), abort]).then(() => { report.status = 'PASS'; }, error => {
+    report.status = 'FAIL';
+    report.error = String(error);
+  }).finally(() => {
+    ended = true;
+    clearTimeout(stopTimer);
+    report.durationMs = Math.round((performance.now() - started) * 1000) / 1000;
+    for (const allocation of allocations) allocation.destroy();
+    if (device) device.destroy();
+    document.title = `${report.status} csarray ${report.case?.mode ?? '?'} empty=${report.case?.empty ?? '?'} dispatches=${report.case?.dispatches ?? '?'} rounds=${report.rounds.length}/${report.case?.repeats ?? '?'}`;
+    log('RESULT ' + JSON.stringify(report));
+  });
+})();
+</script>

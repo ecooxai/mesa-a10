@@ -1794,8 +1794,8 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
    }
 
    /*
-    * Many textures: their states and samplers in one table, one DMA, which leaves the
-    * program room for a shader's uniform runs (g9p_compile_fragment())
+    * Texture states and samplers in one table, one DMA, leaving the PDS constant
+    * register bank for the shader's uniform runs (g9p_compile_fragment()).
     */
    uint32_t table[10 * G9P_MAX_TEXTURES] = { 0 };
    const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM;
@@ -1881,6 +1881,11 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
       src[n] = p->zeros->dev_addr.addr;
       ctrl[n++] = doutd_ctrl(0, 1, false);
    }
+   if (n > G9P_FS_MAX_DMAS)
+      return g9p_error(cmd_buffer->device,
+                       "G9P: fragment uniform program needs %u DMAs (maximum %u)",
+                       n, G9P_FS_MAX_DMAS);
+
    /* data: the source addresses, then the control words; one DOUTD each */
    ctrl[n - 1] |= BITFIELD_BIT(31);
    for (unsigned i = 0; i < n; i++) {
