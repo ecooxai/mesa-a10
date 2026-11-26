@@ -11155,6 +11155,17 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           *     anything new.
           */
          PVR_G5P_HOOK(compute_barrier)
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+            /* The IDFWDF program below is Rogue USC. Finish the native
+             * G9P pass and order the next compute job through its fence.
+             */
+            is_barrier_needed = true;
+            const uint32_t batch = current_sub_cmd->compute.g9p_trace_id;
+            if (batch && batch <= 32)
+               fprintf(stderr, "g9p: compute dependency after batch %u dispatches %u\n",
+                       batch, current_sub_cmd->compute.g9p_trace_dispatch_count);
+            break;
+         }
          /* Issue Data Fence, Wait for Data Fence (IDFWDF) makes the PDS wait
           * for data.
           */
