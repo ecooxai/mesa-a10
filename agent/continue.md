@@ -1,6 +1,6 @@
 # iPad 6 Chromium GPU repair
 
-Updated 2026-11-26 10:50 UTC by GPT-6.2 Astra ultra / astra_ultra_driver using
+Updated 2026-11-26 10:55 UTC by GPT-6.2 Astra ultra / astra_ultra_driver using
 wtruby. Work window 08:17–11:17 UTC. The user requires actual Comet Night
 gameplay at 15 FPS or better with hardware acceleration as tablet on Xorg :0.
 The public game has so far remained on its loading cover. No game FPS measured.
@@ -119,7 +119,13 @@ The source-only stress fixture at 790129d70141b2cf793521edab2e133abf76adb2
 has HTML SHA256 36ea1e5841931be911d4c1f3dea33be6e8199bac39cb8b5ea11c1c0f10ab97b1.
 Ten chained GPU dispatches per round change the token at every hop and check
 all intermediates, for 288 dependencies and 640 exact words over 32 rounds.
-Testing is in progress. Both the original three-dispatch readback and the
+The R8 tester prepared the harness, but no R8 case report had been collected
+in the shared test-artifacts directory by 10:55 UTC. The coordinating turn
+reported an automatic possible-cybersecurity review error and the hardware
+test/build turns were interrupted. The source owner did not restart or
+reroute those actions. The existing R8 build and immutable stage stand.
+R8 same-pass visibility, long-chain stress, game loading and game FPS
+remain unverified. Both the original three-dispatch readback and the
 stress test require native retirement and no faults. The explicit R8 marker
 ends with "native fence". It is intentionally bounded to early batches.
 
