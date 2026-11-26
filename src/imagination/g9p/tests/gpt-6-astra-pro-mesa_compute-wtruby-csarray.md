@@ -93,3 +93,11 @@ cross-submission visibility as an independent control. If the same-pass
 marker is absent, a passing page does not validate the changed Vulkan
 barrier branch. The ordinary independent-buffer cases preserve their old
 behavior when `dependency` is absent.
+
+The stress variant uses `?dispatches=10&dependency=same-pass&repeats=32&timeout_ms=45000`.
+Only dependent cases accept more than three dispatches. For those larger chains
+each shader writes its input token plus one. The CPU reference checks every
+intermediate token, so a consumer reading a different earlier producer in the
+same round also fails. Thirty-two rounds check 640 words over 288 in-stream
+producer/consumer boundaries. Verify one native compute job per round. The
+original three-dispatch variants keep the previously verified shader.

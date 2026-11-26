@@ -49,9 +49,10 @@
     if (!['none', 'same-pass', 'separate'].includes(dependency))
       throw new Error('Invalid dependency: ' + dependency);
     const inputWords = option('length', 1024, 1, 2048);
-    const dispatches = option('dispatches', 1, 1, 3);
+    const dispatches = option('dispatches', 1, 1, dependency === 'none' ? 3 : 10);
+    const stepToken = dispatches > 3;
     if (dependency !== 'none' && (dispatches < 2 || empty !== 'none' || mode !== 'runtime-last'))
-      throw new Error('A dependency case requires two or three runtime-last writers and empty=none');
+      throw new Error('A dependency case requires at least two runtime-last writers and empty=none');
     if (empty === 'middle' && dispatches < 2)
       throw new Error('empty=middle requires at least two writer dispatches');
     const emptyAfterWriter = empty === 'middle' ? Math.ceil(dispatches / 2) :
@@ -62,7 +63,7 @@
     const last = mode.endsWith('-last');
     const lengthOnly = mode === 'length-only';
     const expectedSlots = fixed || lengthOnly ? 2 : 3;
-    report.case = {mode, empty, dependency, emptyAfterWriter, inputWords, inputBytes: inputWords * 4, dispatches,
+    report.case = {mode, empty, dependency, stepToken, emptyAfterWriter, inputWords, inputBytes: inputWords * 4, dispatches,
       repeats, timeoutMs, outputWordsPerDispatch: 2, checkedWordsPerRound: dispatches * 2,
       expectedDriverBufferSlots: expectedSlots, expectedCommonDwords: 2 * expectedSlots + 1,
       workgroupSize: [1, 1, 1], dispatchWorkgroups: [1, 1, 1],
@@ -91,6 +92,7 @@
     const lengthExpr = fixed ? `${inputWords}u` : 'arrayLength(&src.words)';
     const indexExpr = last ? 'min(1023u, n - 1u)' : '0u';
     const valueExpr = lengthOnly ? '0x13579bdfu' : `src.words[${indexExpr}]`;
+    const outputValueExpr = stepToken ? `(${valueExpr} + 1u)` : valueExpr;
     const code = `
 struct Input { words: ${sourceArray} }
 struct Output { words: array<u32, 2> }
@@ -99,7 +101,7 @@ struct Output { words: array<u32, 2> }
 @compute @workgroup_size(1) fn main() {
   let n = ${lengthExpr};
   dst.words[0] = n;
-  dst.words[1] = ${valueExpr};
+  dst.words[1] = ${outputValueExpr};
 }`;
     const module = device.createShaderModule({label: `csarray-${mode}`, code});
     const compilation = await module.getCompilationInfo();
@@ -150,6 +152,8 @@ struct Output { words: array<u32, 2> }
           expected[2 * index + 1] = lengthOnly ? 0x13579bdf : data[last ? Math.min(1023, inputWords - 1) : 0];
           device.queue.writeBuffer(entries[index].input, 0, data);
         }
+        if (stepToken)
+          expected[2 * index + 1] = (expected[2 * index + 1] + 1) >>> 0;
         device.queue.writeBuffer(entries[index].output, 0,
           expected.slice(index * 2, index * 2 + 2).map(value => ~value));
       }
