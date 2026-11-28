@@ -15,6 +15,9 @@ from pathlib import Path
 
 JOBS = Path("/sys/kernel/debug/dri/0/apple_jobs")
 FREQ = Path("/sys/class/devfreq/201000000.gpu/cur_freq")
+INTERRUPTS = Path("/proc/interrupts")
+VXD_LABEL = "208100000.video-codec"
+BACKLIGHT = Path("/sys/class/backlight")
 HZ = os.sysconf("SC_CLK_TCK")
 PAGE_MIB = os.sysconf("SC_PAGE_SIZE") / 1048576
 
@@ -24,6 +27,51 @@ def read(path):
         return path.read_text()
     except OSError:
         return ""
+
+
+def vxd_irq(path=INTERRUPTS):
+    try:
+        with path.open() as stream:
+            cpus = stream.readline().split()
+            if not cpus or not all(re.fullmatch(r"CPU\d+", cpu) for cpu in cpus):
+                return None
+            for line in stream:
+                if VXD_LABEL not in line:
+                    continue
+                irq, _, rest = line.partition(":")
+                fields = rest.split()
+                if not irq.strip().isdecimal() or len(fields) <= len(cpus):
+                    continue
+                # Shared IRQ lines cannot isolate this device's interrupt count.
+                if fields[-1] != VXD_LABEL or fields[-2].endswith(","):
+                    continue
+                counts = fields[:len(cpus)]
+                if all(count.isdecimal() for count in counts):
+                    per_cpu = dict(zip(cpus, map(int, counts)))
+                    return dict(irq=int(irq), label=VXD_LABEL, per_cpu=per_cpu,
+                                total=sum(per_cpu.values()))
+    except OSError:
+        pass
+    return None
+
+
+def backlight_devices(root=BACKLIGHT):
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return None
+    devices = []
+    for entry in entries:
+        try:
+            device_path = str(entry.resolve(strict=True))
+        except (OSError, RuntimeError):
+            device_path = None
+        device = dict(name=entry.name, path=device_path)
+        for attr in ("brightness", "actual_brightness", "max_brightness", "bl_power"):
+            raw = read(entry / attr).strip()
+            device[attr] = int(raw) if raw.isdecimal() else None
+        devices.append(device)
+    return devices
 
 
 def process_family(root):
@@ -76,7 +124,8 @@ def snapshot(root=None):
                 ram_available_mib=mem["MemAvailable"] / 1024,
                 process_count=procs, process_ticks=ticks, rss_sum_mib=round(rss, 3),
                 gpu_freq_hz=int(freq) if freq.isdecimal() else None,
-                gpu_jobs=gpu or None, gpu_util_pct=None)
+                gpu_jobs=gpu or None, gpu_util_pct=None,
+                vxd_irq=vxd_irq(), backlights=backlight_devices())
 
 
 def main():
