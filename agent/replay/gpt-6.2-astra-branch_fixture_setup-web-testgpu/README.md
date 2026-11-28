@@ -12,9 +12,21 @@ sha256sum --quiet -c SHA256SUMS
 python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8765/?pair=360&fish=1000&size=512` in the dedicated test Chromium profile as `tablet` on display `:0`. A single visible tab contains two muted looping videos and the unmodified original Aquarium in a same-origin iframe. For the full-HD pair select `pair=1080`. Set `size=1024` for the 1024-square drawing buffer. A fresh tester controls the measurement, workload bounds, kernel-triggered abort and cleanup. The current 360p gate requires at least 80 MiB of free CMA before launch and stops on a new DMA allocation failure, GPU fault/reset, or free CMA below 16 MiB. Dual 1080p requires separate headroom evaluation.
+Start the versioned root-owned observer with a fresh output directory. Its transient systemd unit runs Chromium and the capture helper as tablet on Xorg display `:0`. Keep a separate remote heartbeat and ensure the desktop is awake. The following example selects the installed browser. The last argument is the tester's observation of the fixture cache state.
 
-Read `window.testgpu.snapshot()` with the DevTools protocol. The snapshot includes the effective fish count and buffer, driver renderer, upstream FPS, scene/model counts, video size, current time and decoded/dropped frames. Inspect Chromium Media diagnostics and VXD/IRQ or kernel traces separately when attributing hardware decode to either codec. Asset counters or page timing alone cannot establish GPU/decoder correctness.
+```sh
+python3 /opt/gpt-6.2-astra-guard_iteration2-wtruby-testgpu-v2/guard.py \
+  "/var/tmp/testgpu-guard-v2/h264-$(date -u +%Y%m%dT%H%M%SZ)" \
+  /usr/lib/chromium/chromium \
+  'http://127.0.0.1:8765/?mode=h264&pair=360&fish=1000&size=512' \
+  'as found'
+```
+
+Use explicit modes `h264`, `hevc`, `aquarium` and `all`. Only the selected players and scene load resources. Use `pair=1080` for full-resolution clips. The fish and buffer settings remain explicit throughout. Replacing the browser argument with `private-r62-v3` selects the private Chromium 156, VA V3 and R62 libraries for this unit, with the archived profile, binary and driver SHA-256 checks. Each invocation creates a fresh profile.
+
+The observer records the current kernel cursor, recent historical matches and initial device holders. It watches every new kernel line from that cursor during a 30-second idle baseline, startup and workload. New kernel faults, GPU fault counter increments, CMA allocation failure counter increments and sustained severe memory pressure stop the owned unit. A low unused CMA reading is telemetry. Memory shutdown requires MemAvailable below 128 MiB across three seconds with full PSI avg10 of at least 1% or unavailable PSI. A ten-second lapse in active frame progress triggers shutdown after progress measurement starts. RuntimeMaxSec is 55 seconds for the owned unit and navigation has a 29-second outer limit. Review footage, raw records and hardware attribution before advancing to the next phase.
+
+Read `window.testgpu.snapshot()` with the DevTools protocol. The snapshot includes the effective fish count and buffer, driver renderer, upstream FPS, scene/model counts, video size, current time, frame-callback media time, presented and decoded/dropped frames. Inspect Chromium Media diagnostics and VXD/IRQ or kernel traces separately when attributing hardware decode to either codec. Asset counters or page timing alone cannot establish GPU/decoder correctness.
 
 ```sh
 python3 /home/tablet/Desktop/testgpu/monitor.py --seconds 40 --out /path/to/new-samples.jsonl --pgid "$test_browser_pgid"

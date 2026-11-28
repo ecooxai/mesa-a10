@@ -12,7 +12,9 @@ Ruby artifact root `../webgpu/test-artifacts/gpt-6.2-astra-branch_fixture_setup-
 
 All 312 hashes verified as tablet in `/home/tablet/Desktop/testgpu`. Ruby keeps the original payload under the artifact root's `package/`. Test fixtures, recipe and metadata are documented in [the concurrent fixture instructions](replay/gpt-6.2-astra-branch_fixture_setup-web-testgpu/README.md). The saved sources include the unmodified Aquarium implementation at `6d56695888ec72b1ef2674498e307f1ab4310226` and two encoded video resolutions using matching 300-frame clips. Media carries Blender Foundation CC BY 3.0 attribution. Package size 79 MiB. The tablet reported 1.6 GiB free after installation.
 
-A fresh tester owns the first low-resolution concurrent run. Serve the fixture on tablet loopback port 8765, then open `/?pair=360&fish=1000&size=512` in the isolated test browser. Recheck CMA just before launch, stop on first new allocator/GPU fault or low-CMA threshold, and close only the owned workload. Preserve kernel and per-second evidence in a new result directory. The 1080p target needs its own explicit headroom decision; the 360p diagnostic score does not validate 1080p.
+The version 2 guard is deployed under `/opt/gpt-6.2-astra-guard_iteration2-wtruby-testgpu-v2/`. Follow the [fixture instructions](replay/gpt-6.2-astra-branch_fixture_setup-web-testgpu/README.md) for exact launch and cleanup. The fresh tester owns the H.264 360p canary, followed by HEVC, 1,000 fish and all three together after a clean run at each preceding phase. Record decoder/renderer identity, frame progress, CPU cores, memory and hardware counters separately. Continue only on measured evidence. Full-HD and 10,000-fish measurements require their own evidence.
+
+The [iteration 2 guard report](qa/gpt-6.2-astra-guard_iteration2-wtruby-policy.md) records old/new source hashes, manifest changes, static tests, timing and the original refusal. It adds no hardware acceptance result. The previous handoff was archived as `agent/archive/continue-gpt-6.2-astra-guard_iteration2-wtruby-20261128T154038Z.md`.
 
 ## Setup verification
 

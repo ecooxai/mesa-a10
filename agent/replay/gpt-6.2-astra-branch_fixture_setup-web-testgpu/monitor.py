@@ -40,6 +40,7 @@ def memory():
 
 def browser():
     result = {}
+    rss_pages = 0
     if args.cgroup:
         ids = read(args.cgroup/"cgroup.procs").split()
     else:
@@ -55,11 +56,16 @@ def browser():
         group = int(fields[2])
         if args.pgid is not None and group != args.pgid:
             continue
-        if args.pgid is None and args.cgroup is None:
-            if name.split("(",1)[-1] not in {"chrome","chromium","chromium-browse","chromium-browser"}:
-                continue
+        try:
+            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        except OSError:
+            continue
+        if exe not in {"chrome","chromium","chromium-browser","chrome_crashpad_handler"}:
+            continue
         result[(pid,int(fields[19]))] = int(fields[11])+int(fields[12])
-    return result
+        if len(fields) > 21:
+            rss_pages += int(fields[21])
+    return result, rss_pages * os.sysconf("SC_PAGE_SIZE") // 1024
 
 def hardware():
     jobs = read("/sys/kernel/debug/dri/0/apple_jobs")
@@ -101,21 +107,25 @@ with args.out.open("x",buffering=1) as out:
         now = time.monotonic()
         boottime = time.clock_gettime(time.CLOCK_BOOTTIME)
         system = cpu()
-        procs = browser()
+        procs, rss = browser()
         usage = group_usage()
-        busy = cores = group_cores = None
+        busy = cores = group_cores = consistent = None
         if previous:
             old_now,old_boot,old_system,old_procs,old_usage = previous
             elapsed=now-old_now
             total=system[0]-old_system[0]
-            if total>0:
-                busy=100*(1-(system[1]-old_system[1])/total)
+            idle=system[1]-old_system[1]
+            expected=elapsed * clock_ticks * len(os.sched_getaffinity(0))
+            consistent=total > 0 and 0 <= idle <= total and .65*expected <= total <= 1.35*expected
+            if consistent:
+                busy=100*(1-idle/total)
             ticks=sum(value-old_procs[key] for key,value in procs.items() if key in old_procs)
             ticks+=sum(value for key,value in procs.items() if key not in old_procs and key[1]/clock_ticks>=old_boot)
             cores=ticks/clock_ticks/elapsed
             if usage is not None and old_usage is not None and usage>=old_usage:
                 group_cores=(usage-old_usage)/1e6/elapsed
         emit({"type":"sample","unix":time.time(),"monotonic":now,"elapsed":now-start,
-              "cpu_busy_percent":busy,"browser_proc_cpu_cores":cores,"browser_cgroup_cpu_cores":group_cores,
+              "host_total_ticks":system[0],"host_idle_ticks":system[1],"host_ticks_consistent":consistent,
+              "browser_sum_rss_kib":rss,"cpu_busy_percent":busy,"browser_proc_cpu_cores":cores,"browser_cgroup_cpu_cores":group_cores,
               "browser_processes":len(procs),"memory_kib":memory(),**hardware()})
         previous=(now,boottime,system,procs,usage)
