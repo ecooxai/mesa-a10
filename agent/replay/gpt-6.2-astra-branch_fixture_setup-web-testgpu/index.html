@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iPad GPU and decoder test</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#11202c;color:#eee;font:14px system-ui,sans-serif}
+form{display:flex;align-items:center;gap:.75em;flex-wrap:wrap;padding:.4em .7em}
+label{display:flex;align-items:center;gap:.3em}select,button{font:inherit}main{display:grid;grid-template-columns:2fr 1fr;gap:5px;height:calc(100vh - 4.5rem);min-height:250px}
+iframe{width:100%;height:100%;border:0;background:#bed9e5}aside{display:grid;grid-template-rows:1fr 1fr;gap:4px;min-height:0}
+figure{margin:0;display:grid;min-height:0;grid-template-rows:auto minmax(0,1fr);background:#080d11}figcaption,output{padding:.2rem .5rem}
+video{width:100%;height:100%;object-fit:contain}output{display:block}
+</style>
+<form id="settings">
+<label>Encoded video <select name="pair"><option value="360">640 × 360</option><option value="1080">1920 × 1080</option></select></label>
+<label>Fish <select name="fish"><option>1000</option><option>10000</option></select></label>
+<label>Drawing buffer <select name="size"><option value="512">512 × 512</option><option value="1024">1024 × 1024</option></select></label>
+<button>Load</button><button type="button" id="resume">Play both videos</button>
+</form>
+<main><iframe title="Original WebGL Aquarium" id="scene"></iframe>
+<aside><figure><figcaption id="h264-label">H.264</figcaption><video id="h264" muted autoplay playsinline loop controls></video></figure>
+<figure><figcaption id="hevc-label">HEVC</figcaption><video id="hevc" muted autoplay playsinline loop controls></video></figure></aside></main>
+<output id="state" aria-live="off">Loading Aquarium and both videos…</output>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const form = document.getElementById("settings");
+for (const key of ["pair", "fish", "size"]) {
+  const select = form.elements[key];
+  if ([...select.options].some(option => option.value === params.get(key))) select.value = params.get(key);
+}
+const config = Object.fromEntries(new FormData(form));
+const runMode = ["all","aquarium","h264","hevc","videos"].includes(params.get("mode")) ? params.get("mode") : "all";
+const frame = document.getElementById("scene");
+const activeScene = ["all","aquarium"].includes(runMode);
+if (activeScene) {
+  const sceneParams = new URLSearchParams({numFish:config.fish,canvasWidth:config.size,canvasHeight:config.size,fitWindow:"false"});
+  frame.src = "aquarium/aquarium.html?" + sceneParams;
+}
+const players = ["h264","hevc"].map(id => document.getElementById(id));
+const activePlayers = players.filter(video => ["all","videos",video.id].includes(runMode));
+const errors = {};
+for (const video of activePlayers) {
+  video.addEventListener("error", () => { errors[video.id] = video.error?.message || "media error"; });
+  video.src = "media/" + video.id + (config.pair === "360" ? "-360" : "") + ".mp4";
+}
+document.getElementById("resume").onclick = () => {
+  for (const v of activePlayers) v.play().catch(e => { errors[v.id] = String(e); });
+};
+const rendererCache = new WeakMap();
+function aquarium() {
+  if (!activeScene) return null;
+  const w = frame.contentWindow;
+  const gl = w?.gl;
+  if (!gl) return {ready:false};
+  if (!rendererCache.has(gl)) {
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    rendererCache.set(gl, ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+  }
+  const scenes = Object.values(w.g_scenes || {});
+  const canvas = gl.canvas;
+  return {ready:!gl.isContextLost(),renderer:rendererCache.get(gl),width:gl.drawingBufferWidth,height:gl.drawingBufferHeight,
+    fish:w.g_numFish?.[w.g?.globals?.fishSetting] ?? null,fps:Number(w.g_fpsTimer?.averageFPS) || null,
+    scenes:scenes.length,models:scenes.reduce((n,s) => n + (s.models?.length || 0),0),
+    displayWidth:canvas.clientWidth,displayHeight:canvas.clientHeight};
+}
+function snapshot() {
+  return {time:Date.now(),performanceMs:performance.now(),visibility:document.visibilityState,config,mode:runMode,aquarium:aquarium(),
+    videos:Object.fromEntries(activePlayers.map(v => {
+      const q = v.getVideoPlaybackQuality();
+      return [v.id,{time:v.currentTime,duration:Number.isFinite(v.duration)?v.duration:null,readyState:v.readyState,paused:v.paused,
+        width:v.videoWidth,height:v.videoHeight,frames:q.totalVideoFrames,dropped:q.droppedVideoFrames,
+        decoded:v.webkitDecodedFrameCount ?? null,error:errors[v.id] ?? null,errorCode:v.error?.code ?? null}];
+    }))};
+}
+window.testgpu = {snapshot};
+function show() {
+  const s=snapshot();
+  document.getElementById("state").textContent=s.aquarium?.ready ?
+    s.aquarium.fish+" fish · "+s.aquarium.width+" × "+s.aquarium.height+" · "+(s.aquarium.fps ?? "—")+" FPS · "+s.aquarium.renderer :
+    (activeScene ? "Aquarium loading" : "Video-only measurement");
+  for (const [id,v] of Object.entries(s.videos)) document.getElementById(id+"-label").textContent =
+    (id==="hevc" ? "HEVC" : "H.264")+" · "+(v.error || (v.paused?"paused":"playing")+" · "+v.frames+" frames · "+v.dropped+" drops");
+}
+setInterval(show,1000);
+</script></html>

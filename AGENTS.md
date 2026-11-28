@@ -88,3 +88,7 @@ The final independent report is agent/qa/gpt-6.2-astra-ipad_final_report_evaluat
 Final V2 compiler acceptance covers host and WebGL pixel tests plus a fully loaded physical Aquarium; its native CTS extension did not run. System packages remain unchanged. Private VA V3 and R62 were used for the completed media windows. Replay sources are in agent/replay/.
 
 Tablet SSH/CDP was lost after 12:27:40 UTC. Final CPU-log retrieval and task-browser/display cleanup remain unconfirmed until a read-only recovery check succeeds. Do not claim a kernel failure or network-only cause without evidence. No new test launches after 12:36 UTC in this bounded task. See agent/continue.md for exact remaining cleanup.
+
+## Concurrent Chromium diagnostic on 2026-11-28
+
+Current branch `gpt-6.2-astra-ultra-branch_fixture_setup-chromewebgpufix` starts at `7260b3efe`. The new request opens both codec files and the complete Aquarium together in one visible Chromium tab on Xorg display `:0` as `tablet`. Follow the current handoff for recovery evidence, the fixture manifest and the low-memory test gate. Use fresh independent testers and capture one-second resource samples. Keep the two pre-existing untracked backup files and unrelated display processes intact.
