@@ -1,0 +1,379 @@
+From 4aef5760bda0d9a712715eeca8e9d8cfa17e18a5 Mon Sep 17 00:00:00 2001
+From: "GPT-6.2 Astra VA producer sync" <codex@localhost>
+Date: Sat, 28 Nov 2026 19:30:10 +0800
+Subject: [PATCH] Wait for hardware completion on pre-exported HEVC and H.264
+ pictures
+
+Associate capture errors with their frame generation and keep content validity separate from safe capture slot reuse.
+
+Generated-by: LLM
+---
+ src/codec_h264.c   |   2 +-
+ src/codec_hevc.c   |   2 +-
+ src/decode.c       | 137 ++++++++++++++++++++++++++++++++++++---------
+ src/surface.c      |  32 ++++++++---
+ src/v4l2_request.h |  12 +++-
+ 5 files changed, 149 insertions(+), 36 deletions(-)
+
+diff --git a/src/codec_h264.c b/src/codec_h264.c
+index 9c5459e..452d564 100644
+--- a/src/codec_h264.c
++++ b/src/codec_h264.c
+@@ -847,7 +847,7 @@ static VAStatus h264_end_picture(struct v4l2r_context *ctx)
+ 	if (!codec->have_pic || !codec->num_slices)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
+-	return h264_submit(ctx, true);
++	return v4l2r_finish_exported_picture(ctx, h264_submit(ctx, true));
+ }
+ 
+ static const VAProfile h264_profiles[] = {
+diff --git a/src/codec_hevc.c b/src/codec_hevc.c
+index b57536a..91c642f 100644
+--- a/src/codec_hevc.c
++++ b/src/codec_hevc.c
+@@ -905,7 +905,7 @@ static VAStatus hevc_end_picture(struct v4l2r_context *ctx)
+ 	if (!codec->have_pic || !codec->num_slices)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
+-	return hevc_submit(ctx, true);
++	return v4l2r_finish_exported_picture(ctx, hevc_submit(ctx, true));
+ }
+ 
+ static const VAProfile hevc_profiles[] = {
+diff --git a/src/decode.c b/src/decode.c
+index 06952c5..3842322 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -206,6 +206,10 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 		v4l2r_trace("DQBUF OUTPUT  #%u (bitstream consumed)\n",
+ 			  buffer.index);
+ 	} else {
++		if (buffer.index >= ctx->nb_captures)
++			return -EIO;
++
++		struct v4l2r_surface *surface = ctx->captures[buffer.index].surface;
+ 		ctx->queued_capture &= ~(UINT64_C(1) << buffer.index);
+ 		ctx->completed++;
+ 		v4l2r_trace("DQBUF CAPTURE #%u (surface 0x%08x) decode done, "
+@@ -213,13 +217,18 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 			  capture_surface_id(ctx, buffer.index),
+ 			  (unsigned long long)ctx->completed,
+ 			  __builtin_popcountll(ctx->queued_capture), buffer.flags);
+-		if (buffer.index < ctx->nb_captures &&
+-		    ctx->captures[buffer.index].surface) {
+-			ctx->captures[buffer.index].surface->status =
+-				VASurfaceReady;
++		if (surface) {
++			surface->status = VASurfaceReady;
++			if (buffer.flags & V4L2_BUF_FLAG_ERROR)
++				surface->decode_result = VA_STATUS_ERROR_DECODING_ERROR;
++			if (surface->exported_before_decode &&
++			    (surface->decode_seq <= 256 || surface->decode_result != VA_STATUS_SUCCESS))
++				v4l2r_trace("producer done surface=%#x index=%u gen=%llu flags=%#x\n",
++					    surface->id, buffer.index,
++					    (unsigned long long)surface->decode_seq, buffer.flags);
+ 			/* Start the format conversion right away so it
+ 			 * overlaps subsequent decodes. */
+-			if (ctx->conv)
++			if (ctx->conv && surface->decode_result == VA_STATUS_SUCCESS)
+ 				v4l2r_convert_kick(ctx, buffer.index);
+ 		}
+ 	}
+@@ -234,46 +243,109 @@ static void dequeue_completed_buffers(struct v4l2r_context *ctx,
+ 		continue;
+ }
+ 
+-static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
++/* Enter and leave with ctx->mutex held. DQBUF is nonblocking. A concurrent
++ * query or wait may reap our target while poll sleeps, so recheck its recorded
++ * generation periodically even if that other caller consumed the wakeup. */
++static VAStatus wait_on_capture_locked(struct v4l2r_context *ctx, int index,
++				       struct v4l2r_surface *surface, uint64_t seq)
+ {
+-	struct pollfd pollfd = {
+-		.fd = ctx->video_fd,
+-		.events = POLLIN,
+-	};
++	if (index < 0 || (unsigned int)index >= ctx->nb_captures)
++		return VA_STATUS_ERROR_INVALID_SURFACE;
++
++	const uint64_t bit = UINT64_C(1) << index;
++	const uint64_t deadline = v4l2r_now_ns() + V4L2R_POLL_TIMEOUT_MS * 1000000ull;
++	struct pollfd pfd = { .fd = ctx->video_fd, .events = POLLIN };
++	VAStatus failure = VA_STATUS_ERROR_OPERATION_FAILED;
++	bool poll_failed = false;
++
++	for (;;) {
++		if (surface) {
++			if (ctx->captures[index].surface != surface || surface->decode_seq != seq)
++				return VA_STATUS_ERROR_OPERATION_FAILED;
++			if (surface->decode_result != VA_STATUS_SUCCESS)
++				return surface->decode_result;
++		}
++		if (!(ctx->queued_capture & bit))
++			return VA_STATUS_SUCCESS;
+ 
+-	if (ctx->queued_capture)
+-		dequeue_completed_buffers(ctx, ctx->capture_format.type);
++		int ret = dequeue_buffer(ctx, ctx->capture_format.type);
++		if (ret < 0 && ret != -EAGAIN && ret != -EINTR)
++			break;
++		if (!ret && !(ctx->queued_capture & bit))
++			continue;
+ 
+-	while (ctx->queued_capture & (UINT64_C(1) << index)) {
+-		int ret = poll(&pollfd, 1, V4L2R_POLL_TIMEOUT_MS);
+-		if (ret <= 0)
+-			return -EIO;
++		uint64_t now = v4l2r_now_ns();
++		if (now >= deadline) {
++			failure = VA_STATUS_ERROR_TIMEDOUT;
++			break;
++		}
++		if (ret != -EAGAIN)
++			continue;
++		if (poll_failed)
++			break;
+ 
+-		ret = dequeue_buffer(ctx, ctx->capture_format.type);
+-		if (ret < 0 && ret != -EAGAIN)
+-			return ret;
++		int timeout_ms = (deadline - now + 999999) / 1000000;
++		if (timeout_ms > 10)
++			timeout_ms = 10;
++		pthread_mutex_unlock(&ctx->mutex);
++		ret = poll(&pfd, 1, timeout_ms);
++		poll_failed = ret < 0 ? errno != EINTR :
++			      (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
++		pthread_mutex_lock(&ctx->mutex);
+ 	}
+ 
+-	return 0;
++	/* Once a picture has failed its completion boundary, a later reap
++	 * must not turn the same generation into a valid client frame. */
++	if (surface)
++		surface->decode_result = failure;
++	return failure;
+ }
+ 
+ VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index)
+ {
+-	int ret;
++	VAStatus status;
+ 
+ 	if (capture_index < 0 || !ctx->streaming)
+ 		return VA_STATUS_SUCCESS;
+ 
+ 	pthread_mutex_lock(&ctx->mutex);
+-	ret = wait_on_capture_locked(ctx, capture_index);
++	status = wait_on_capture_locked(ctx, capture_index, NULL, 0);
+ 	pthread_mutex_unlock(&ctx->mutex);
+ 
+-	if (ret < 0) {
++	if (status != VA_STATUS_SUCCESS)
+ 		v4l2r_log("failed waiting on CAPTURE buffer %d\n", capture_index);
+-		return VA_STATUS_ERROR_OPERATION_FAILED;
+-	}
++	return status;
++}
+ 
+-	return VA_STATUS_SUCCESS;
++VAStatus v4l2r_sync_decoded_surface(struct v4l2r_surface *surface, uint64_t seq)
++{
++	struct v4l2r_context *ctx = surface->ctx;
++	VAStatus status;
++
++	pthread_mutex_lock(&ctx->mutex);
++	if (!seq)
++		seq = surface->decode_seq;
++	status = wait_on_capture_locked(ctx, surface->capture_index, surface, seq);
++	pthread_mutex_unlock(&ctx->mutex);
++	return status;
++}
++
++VAStatus v4l2r_finish_exported_picture(struct v4l2r_context *ctx, VAStatus status)
++{
++	struct v4l2r_surface *surface = ctx->pic.target;
++
++	if (status != VA_STATUS_SUCCESS || !surface->exported_before_decode ||
++	    ctx->capture_memory != V4L2_MEMORY_DMABUF || ctx->conv)
++		return status;
++
++	uint64_t seq = ctx->pic.decode_seq;
++	if (!seq)
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++	status = v4l2r_sync_decoded_surface(surface, seq);
++	if (seq <= 256 || status != VA_STATUS_SUCCESS)
++		v4l2r_trace("producer return surface=%#x index=%d gen=%llu status=%#x\n",
++			    surface->id, surface->capture_index, (unsigned long long)seq, status);
++	return status;
+ }
+ 
+ void v4l2r_reap_capture(struct v4l2r_context *ctx)
+@@ -424,6 +496,7 @@ VAStatus v4l2r_picture_begin(struct v4l2r_context *ctx,
+ 	ctx->pic.output = output;
+ 	ctx->pic.target = target;
+ 	ctx->pic.ref_mask = 0;
++	ctx->pic.decode_seq = 0;
+ 
+ 	return VA_STATUS_SUCCESS;
+ }
+@@ -470,6 +543,7 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
+ 	struct v4l2r_output_buffer *output = ctx->pic.output;
+ 	struct v4l2r_surface *target = ctx->pic.target;
+ 	uint32_t flags;
++	bool capture_queued = false;
+ 	int ret;
+ 
+ 	if (!output || !target || target->capture_index < 0)
+@@ -518,6 +592,11 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
+ 			goto fail;
+ 		}
+ 
++		capture_queued = true;
++		target->decode_result = VA_STATUS_SUCCESS;
++		target->decode_seq = ctx->submitted;
++		ctx->pic.decode_seq = ctx->submitted;
++
+ 		/* ctx->submitted is now this frame's sequence number. Mark every
+ 		 * buffer it references as needed until this frame completes, so a
+ 		 * later decode cannot overwrite a reference still in use. */
+@@ -541,11 +620,17 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
+ 
+ 	ctx->queued_request |= 1u << output->index;
+ 	target->status = VASurfaceRendering;
++	if (target->exported_before_decode && target->decode_seq <= 256)
++		v4l2r_trace("producer submit surface=%#x index=%d gen=%llu held=%d\n",
++			    target->id, target->capture_index,
++			    (unsigned long long)target->decode_seq, !last_slice);
+ 
+ 	pthread_mutex_unlock(&ctx->mutex);
+ 	return VA_STATUS_SUCCESS;
+ 
+ fail:
++	if (capture_queued || (!first_slice && ctx->pic.decode_seq))
++		target->decode_result = VA_STATUS_ERROR_OPERATION_FAILED;
+ 	pthread_mutex_unlock(&ctx->mutex);
+ 	return VA_STATUS_ERROR_OPERATION_FAILED;
+ }
+diff --git a/src/surface.c b/src/surface.c
+index 124a03d..5444517 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -102,7 +102,17 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
+ 		 * with the context (V4L2 cannot free single buffers) but is
+ 		 * detached from the surface and returned to the free pool
+ 		 * for reuse by later decodes. */
+-		v4l2r_surface_ready(surface);
++		VAStatus status = v4l2r_surface_ready(surface);
++		if (status != VA_STATUS_SUCCESS && surface->ctx &&
++		    surface->capture_index >= 0 &&
++		    v4l2r_sync_capture(surface->ctx, surface->capture_index) != VA_STATUS_SUCCESS)
++			return status;
++	}
++
++	for (int i = 0; i < num_surfaces; i++) {
++		struct v4l2r_surface *surface = V4L2R_SURFACE_GET(drv, surface_list[i]);
++		if (!surface)
++			return VA_STATUS_ERROR_INVALID_SURFACE;
+ 		if (surface->ctx && surface->capture_index >= 0)
+ 			v4l2r_context_release_capture(surface->ctx,
+ 						      surface->capture_index);
+@@ -144,17 +154,22 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
+ 	/* A frame held back for reordering reports rendering until submitted. */
+ 	v4l2r_flush_surface(surface);
+ 
+-	if (surface->ctx && surface->capture_index >= 0 &&
+-	    surface->status == VASurfaceRendering)
+-		v4l2r_reap_capture(surface->ctx);
++	struct v4l2r_context *ctx = surface->ctx;
++	if (ctx && surface->capture_index >= 0)
++		v4l2r_reap_capture(ctx);
+ 
++	if (ctx)
++		pthread_mutex_lock(&ctx->mutex);
++	VAStatus result = surface->decode_result;
+ 	*status = surface->status;
+ 
+ 	/* Decoded but not yet run through the format converter. */
+ 	if (*status == VASurfaceReady && surface->convert_pending)
+ 		*status = VASurfaceRendering;
++	if (ctx)
++		pthread_mutex_unlock(&ctx->mutex);
+ 
+-	return VA_STATUS_SUCCESS;
++	return result;
+ }
+ 
+ VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config,
+@@ -247,10 +262,10 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
+ 	v4l2r_flush_surface(surface);
+ 
+ 	if (!surface->ctx || surface->capture_index < 0)
+-		return VA_STATUS_SUCCESS;
++		return surface->decode_result;
+ 
+ 	uint64_t t0 = v4l2r_now_ns();
+-	status = v4l2r_sync_capture(surface->ctx, surface->capture_index);
++	status = v4l2r_sync_decoded_surface(surface, 0);
+ 	v4l2r_trace("export sync (surface 0x%08x buf #%d): %.2f ms\n",
+ 		    surface->id, surface->capture_index,
+ 		    (v4l2r_now_ns() - t0) / 1e6);
+@@ -278,6 +293,7 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
+ 
+ 	free(backing);
+ 	surface->backing = NULL;
++	surface->exported_before_decode = false;
+ }
+ 
+ /*
+@@ -838,6 +854,8 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
+ 		return status;
+ 
+ 	status = fill_prime_descriptor(&view, flags, descriptor);
++	if (status == VA_STATUS_SUCCESS && surface->capture_index < 0)
++		surface->exported_before_decode = true;
+ 	if (status == VA_STATUS_SUCCESS && getenv("LIBVA_V4L2_TRACE")) {
+ 		VADRMPRIMESurfaceDescriptor *prime = descriptor;
+ 		for (unsigned int i = 0; i < prime->num_objects; i++)
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index fce4284..8863f6f 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -177,6 +177,10 @@ struct v4l2r_surface {
+ 	uint32_t fourcc;		/* requested pixel format, 0 = default */
+ 	int capture_index;		/* CAPTURE buffer index, -1 if unbound */
+ 	VASurfaceStatus status;
++	bool exported_before_decode;
++	/* Current CAPTURE generation and its sticky result, under ctx->mutex. */
++	uint64_t decode_seq;
++	VAStatus decode_result;
+ 	struct v4l2r_surface_backing *backing;
+ 	/* A finished decode still needs (or is undergoing) format conversion
+ 	 * into the backing. Protected by ctx->mutex. */
+@@ -242,6 +246,7 @@ struct v4l2r_output_buffer {
+ struct v4l2r_picture {
+ 	struct v4l2r_output_buffer *output;
+ 	struct v4l2r_surface *target;
++	uint64_t decode_seq;
+ 	/* Bitmask of CAPTURE buffer indices this frame references, accumulated
+ 	 * as the codec resolves reference timestamps. Used to mark those
+ 	 * buffers as needed until this frame completes. */
+@@ -540,7 +545,12 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
+ 		      struct v4l2_ext_control *controls, unsigned int count,
+ 		      bool first_slice, bool last_slice);
+ 
+-/* Block until the CAPTURE buffer of the surface has been dequeued. */
++/* Wait for this surface's decode, including the result of an earlier reap. */
++VAStatus v4l2r_sync_decoded_surface(struct v4l2r_surface *surface, uint64_t seq);
++/* Used only after the final HEVC/H.264 request submission in EndPicture. */
++VAStatus v4l2r_finish_exported_picture(struct v4l2r_context *ctx, VAStatus status);
++
++/* Drain the physical CAPTURE slot for reuse, independently of pixel validity. */
+ VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index);
+ 
+ /* Block until at least the first target frames have completed decoding, i.e.
+-- 
+2.55.0
+

@@ -1,0 +1,21 @@
+[options]
+buildtype = release
+prefix = /usr
+b_ndebug = true
+vulkan-drivers = imagination
+gallium-drivers = 
+platforms = x11,wayland
+glx = disabled
+egl = disabled
+gbm = disabled
+llvm = disabled
+mesa-clc = system
+precomp-compiler = system
+video-codecs = 
+c_args = -Wno-error=incompatible-pointer-types-discards-qualifiers
+cpp_args = -Wno-error=incompatible-pointer-types-discards-qualifiers
+
+[properties]
+cross_file = ['/mnt/p3/project/ipadlinux/build/mesa/cross-aarch64.ini']
+native_file = ['/mnt/p3/project/ipadlinux/build/mesa/native.ini']
+

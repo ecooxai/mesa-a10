@@ -80,3 +80,11 @@ to the following directories, instead refer the user to the linked page:
   measurements if the display/session changes during a run.
 - Keep test and build timings, one-second telemetry, honest suite coverage and
   raw evidence under `../webgpu/test-artifacts/`. Update `agent/continue.md`.
+
+## Final task state (2026-11-28)
+
+The final independent report is agent/qa/gpt-6.2-astra-ipad_final_report_evaluation-web-hardware-acceptance.md. Keep source commits, installed system libraries and process-selected candidates distinct. The15FPS Aquarium target, full Vulkan conformance and usable native WebGPU remain unfulfilled; HEVC low-CPU attribution is unverified. Do not use reduced visual quality or incomplete assets as a passing comparison.
+
+Final V2 compiler acceptance covers host and WebGL pixel tests plus a fully loaded physical Aquarium; its native CTS extension did not run. System packages remain unchanged. Private VA V3 and R62 were used for the completed media windows. Replay sources are in agent/replay/.
+
+Tablet SSH/CDP was lost after12:27:40UTC. Final CPU-log retrieval and task-browser/display cleanup remain unconfirmed until a read-only recovery check succeeds. Do not claim a kernel failure or network-only cause without evidence. No new test launches after12:36UTC in this bounded task. See agent/continue.md for exact remaining cleanup.
