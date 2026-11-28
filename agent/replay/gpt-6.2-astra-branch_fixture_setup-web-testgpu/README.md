@@ -15,7 +15,7 @@ python3 -m http.server 8765 --bind 127.0.0.1
 Start the versioned root-owned observer with a fresh output directory. Its transient systemd unit runs Chromium and the capture helper as tablet on Xorg display `:0`. Keep a separate remote heartbeat and ensure the desktop is awake. The following example selects the installed browser. The last argument is the tester's observation of the fixture cache state.
 
 ```sh
-python3 /opt/gpt-6.2-astra-guard_iteration2-wtruby-testgpu-v2/guard.py \
+python3 /opt/gpt-6.2-astra-access_inventory-wtruby-testgpu-v3-9b2cc5cd4730/guard.py \
   "/var/tmp/testgpu-guard-v2/h264-$(date -u +%Y%m%dT%H%M%SZ)" \
   /usr/lib/chromium/chromium \
   'http://127.0.0.1:8765/?mode=h264&pair=360&fish=1000&size=512' \

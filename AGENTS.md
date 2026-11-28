@@ -99,3 +99,5 @@ The isolated compressed OUTPUT-ring candidate is documented in
 agent/qa/gpt-6.2-astra-output_ring_candidate-wtruby.md. Keep private Chromium
 and VA selection per process, verify the exact DSO and requested/returned
 counts, and retain the deployed V3 library as the baseline.
+
+Use the version 3 guard pinned in `agent/continue.md` to classify fresh Apple VXD HEVC picture refusals. The fixture replay instructions identify its installed path.

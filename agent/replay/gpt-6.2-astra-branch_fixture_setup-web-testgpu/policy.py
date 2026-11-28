@@ -6,6 +6,10 @@ from pathlib import Path
 
 FAULT = re.compile(r'(?:apple[-_ ]?vxd|vxd[-_ ]?dec|powervr|pvr[-_ ]?drm|rogue|apple[-_ ]?adbe|\bgpu\b).*?(?:fail|cannot allocate|out of memory|fault|hang|time[d ]?out|reset|recover)|(?:hardware|GPU) (?:fault|hang|reset)|cma_alloc.*fail|oom-kill:|Out of memory:|Killed process [0-9]+', re.I)
 
+HEVC_PICTURE_REFUSED = re.compile(
+    r'\bapple-vxd\b[^\n]*\bhevc\s+decode\s*:\s*picture\s+refused\b', re.I
+)
+
 def read(path):
     try:
         return Path(path).read_text().strip()
@@ -62,10 +66,10 @@ class LivePolicy:
             self.pressure_start = None
 
 def new_kernel_fault(line):
-    return bool(FAULT.search(line))
+    return bool(FAULT.search(line) or HEVC_PICTURE_REFUSED.search(line))
 
 def historical_summary(lines):
-    matches = [line for line in lines if FAULT.search(line)]
+    matches = [line for line in lines if new_kernel_fault(line)]
     return dict(count=len(matches), latest=matches[-10:])
 
 def device_holders():

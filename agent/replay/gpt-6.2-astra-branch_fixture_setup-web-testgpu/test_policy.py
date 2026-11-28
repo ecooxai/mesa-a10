@@ -10,6 +10,19 @@ class GuardPolicyTests(unittest.TestCase):
         self.assertTrue(new_kernel_fault(line))
         self.assertTrue(new_kernel_fault('apple-vxd failed to allocate 3342336 bytes'))
 
+    def test_hevc_picture_refusal_in_journal(self):
+        line = ('apple-vxd 208100000.video-codec: hevc decode: picture refused: '
+                'data_byte_offset outside its slice NAL')
+        self.assertEqual(historical_summary([line])['latest'], [line])
+        self.assertTrue(new_kernel_fault(line))
+        self.assertTrue(new_kernel_fault('APPLE-VXD: HEVC decode : picture refused'))
+        for unrelated in ('other-driver: hevc decode: picture refused',
+                          'apple-vxd: h264 decode: picture refused',
+                          'apple-vxd: hevc decode: picture accepted',
+                          'apple-vxd: ready\nother: hevc decode: picture refused'):
+            with self.subTest(line=unrelated):
+                self.assertFalse(new_kernel_fault(unrelated))
+
     def test_low_cma_and_stable_old_fault_count_allow_idle(self):
         p = LivePolicy()
         sample = dict(mem_available_kib=1400000, cma_free_kib=0, memory_psi={},gpu_faults=3)
