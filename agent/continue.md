@@ -1,33 +1,47 @@
-# iPad A10 task continuation — 28 November 2026
+# iPad A10 continuation — 28 November 2026
 
-## Stop and handoff state
+## Task boundary and final evidence
 
-The requested five-hour task ends at12:55UTC. New functional/performance runs were frozen at12:36UTC. Do not restart an unfinished test automatically. Read the final independent report before choosing a new iteration:
-[Hardware acceptance](qa/gpt-6.2-astra-ipad_final_report_evaluation-web-hardware-acceptance.md).
+The five-hour deadline is 12:55 UTC. New functional and performance runs were frozen at 12:36 UTC. Do not restart a queued or unfinished test automatically.
 
-Main branch: gpt-6.2-astra-ultra-chromewebgpufix-20261128, initial056e9813; source setupfeece321, DTDfixe0eb2f94, monitor a0d0eb04. This final handoff commit adds documentation and replay inputs. The two pre-existing src/imagination/vulkan/*.bak-20261125-pre-omnibox files remain untouched and untracked. Existing worktrees are retained. Nothing was pushed upstream.
+Read [the final independent report](qa/gpt-6.2-astra-ipad_final_report_evaluation-web-hardware-acceptance.md) before a new iteration. The main branch is `gpt-6.2-astra-ultra-chromewebgpufix-20261128`, starting at `056e9813`. The setup, DTD fix and instrumentation commits are `feece321`, `e0eb2f94` and `a0d0eb04`. Final documentation and replay sources were committed separately. Two existing `src/imagination/vulkan/*.bak-20261125-pre-omnibox` files remain untracked and untouched. Existing worktrees were retained. No upstream push occurred.
 
-Final strict full-quality Aquarium:4.219925994FPS,255native frames/60.4276s, original10k fish/1024square/all8options, all88image wrappers loaded,36models/28scenes. Final GPU286701 mapped V2 SHA39a9b5c3335fdf7f7da1b37063c822e19152216f0af28235cd6b9f5dcb5a1783, built from3a64d88cf7aa87a3085058696e65487bcbd42b72 (parentf9a3eceed onR62). Nine sampler/material, five varying, one projected regression passed hardware readback. The15FPS target failed. Earlier incomplete-assets/reduced-quality results do not demonstrate a speedup. FinalV2 native CTS extension did not run.
+The strict original Aquarium run produced **4.219925994 FPS**, 255 native frames in 60.4276 seconds. It used 10,000 fish, a 1024-square drawing buffer, all eight options, all 88 loaded image wrappers, 36 models and 28 scenes. GPU PID 286701 mapped V2 SHA-256 `39a9b5c3335fdf7f7da1b37063c822e19152216f0af28235cd6b9f5dcb5a1783`, built from `3a64d88cf7aa87a3085058696e65487bcbd42b72`. Nine sampler/material checks, five varying checks and one projected regression passed hardware readback. The 15 FPS target failed. Earlier incomplete-asset and reduced-quality results do not establish a speedup. The final V2 native CTS extension did not run.
 
-Earlier R62 historical-profile67selected CTS cases yielded64Pass/3NotSupported across recorded invocations; awake XCB7/7. Stock installedcompute lostthedevice. Host fresh configuredMesa35/35 afterDTDrepair, notwholeVulkanconformance. vkmark stock1413vsR621419 are single comparisons, not a demonstrated gain. Native Dawn WebGPU adapter remained rejected by requiredcompressedformat capabilities.
+The earlier R62 historical profile produced 64 Pass and 3 NotSupported results across 67 selected CTS cases and recorded invocations; awake XCB was 7/7. The installed stock compute case lost the device. The fresh configured host Mesa suite passed 35/35 after the DTD repair. These are separate scopes, not full Vulkan conformance. Stock/R62 vkmark scores of 1413/1419 are single comparisons, not a demonstrated gain. The native Dawn adapter remained rejected by compressed-format requirements.
 
-Clean private Chromium156/R62/VA-V3 media results:1080p60H2643588decoded/2drops in60.0167s with0.3978CPUcore;1080p30HEVC1738decoded/47drops in60.0315s. HardwareVXD and correct continuous-forward active-KMS pixels proven forboth. HEVC full-runCPUaccounting failed consistency; lowCPU remainsunverified. Pausedseek/scanout timing andtightCMA remainopen. Nativehardwaredownloadcontrols werepre-backedDMABUF, notMMAP. No finalmatchedV1 asynchronous timedcomparison.
+Clean private Chromium 156, R62 GPU and VA V3 results were:
+
+- H.264, 1080p60: 3588 decoded frames, 2 drops in 60.0167 seconds, 0.3978 CPU cores on average.
+- HEVC, 1080p30: 1738 decoded frames, 47 drops in 60.0315 seconds. The full-run CPU accounting failed a consistency check; low CPU remains unverified.
+
+Both codecs have VXD completion/IRQ evidence and independently matched continuous-forward active-KMS frames. Paused seek/presentation timing and tight CMA remain unresolved. Native hardware-download controls used pre-backed DMABUF, not MMAP. The final matched V1 asynchronous comparison was not run.
 
 ## Last reachable device state
 
-The final GPU browser wasclosed withfive-second kernelguard, noexplicitfault/hang/reset. A subsequent briefV3 HEVC CPUdiscriminator completed16splay/3sdrain/15spause. Last confirmedtabletCDP response:12:27:40.024UTC, browserPID287225, samplerPID287426. Then192.168.1.7:22SSHtimedout andCDPtunnelrefusedconnections. Causeunknown: no kernel/boot evidence distinguishesnetwork loss fromdevice failure. Both heldRubySSHcommandchains cancelledexit130; noqueuedhardwarelaunch remains. Native extension neverstarted. Lastcontrolbrowserclose andtemporarydisplayrestoration areUNCONFIRMED. The completed independentCPUrawfile is stillontablet at results/debian-vaapi-v3-cpu-control/cpu-independent.jsonl.
+The final graphics browser was closed with a five-second kernel guard and no explicit fault, hang or reset. A later V3 HEVC CPU discriminator completed 16 seconds of play, 3 seconds of drain and 15 seconds of pause. The last confirmed tablet CDP response was **12:27:40.024 UTC**, browser PID 287225 and sampler PID 287426.
 
-Upon reachability, retrieveexistinglogs andkernel/bootstate beforefurtherwork; closeonlytask-ownedbrowserprocesses, stopownedCMAmonitor ifstillrunning, keepownedtraceinstanceoff, restoretablet xset s300 0. Do notreboot, resetGPU orrestartAurora/Xorg onthisevidence. The originalXorg/Aurora andotherapps wereoutside scope.
+After that, SSH to `192.168.1.7:22` timed out and the CDP tunnel refused connections. The cause is unknown: there is no retrieved kernel or boot evidence to distinguish network loss from device failure. Both held Ruby command chains were cancelled with exit 130. No queued hardware launch remains. The native extension never started.
+
+The last control browser's closure and temporary display restoration are **unconfirmed**. Its completed independent CPU raw file remains on the tablet at `results/debian-vaapi-v3-cpu-control/cpu-independent.jsonl` under the task directory.
+
+When reachability returns, retrieve existing logs and kernel/boot state before further work. Close only the task browser, stop its CMA monitor if still running, leave the task trace instance off, and restore `xset s 300 0` as `tablet`. Do not reboot, reset the GPU or restart Aurora/Xorg on the current evidence. Unrelated desktop processes remain outside this task.
 
 ## Source, release and replay paths
 
-Ruby rawroot:/mnt/p3/project/ipadlinux/webgpu/test-artifacts/gpt-6.2-astra-ipad_authorized_executor-wtruby-20261128.
-Tabletroot:/home/tablet/gpt-6.2-astra-ipad_branch_instrument-wtruby-20261128.
-FinalGPUraw:results/aquarium-fs-route-v2-httpwarm2 (source-sidegraphics-final/device).
-Cleanmedia:results/debian-vaapi-v3-h264-timed anddebian-vaapi-v3-hevc-clean.
-PrivateGPUworktree:Rubyrawroot/wsi-diag/src, branchgpt-6.2-astra-ultra-ipad_geometry_final_iteration-chromewebgpufix. Despitehistoricaldirectoryname, final3a64d88c containsONLYcurrent-pass+metadata fixesonR62, noWSItiming orCSBgrowth.
-PrivateVArepo:Rubyrawroot/vaapi-fix/libva-v4l2_request-cac6ece0e23ac1f944dd3af266680aff0c3184df, branchgpt-6.2-astra-ultra-ipad_vaapi_producer_sync_fix-chromewebgpufix. FunctionalV1=6660c2f, V3=4aef5760; finaldocumentation603fe83. Systemdriver/browserpackagesunchanged.
+Ruby artifact root:
+`/mnt/p3/project/ipadlinux/webgpu/test-artifacts/gpt-6.2-astra-ipad_authorized_executor-wtruby-20261128`
 
-[Replay source](replay/gpt-6.2-astra-ipad_authorized_executor-web-launch.sh), [25-value profile](replay/gpt-6.2-astra-ipad_authorized_executor-r62-profile.env), [exact patch/parent manifest](replay/source-manifest.json). Newlauncherwas syntax/static-reviewed, NOTre-run/copiedontablet afterconnectionloss. Media defaultsR62+V3; V2isexplicitAquarium-onlyopt-in. ConvenienceMP4page launch differsfromthe originaltimedharness; measureopensverifiedplayerforCDPrunner. ThewrapperpinsDSO/profilehashes, checksICDpath, clearsinheritedtrace/selectorvariables, andusesanisolatedtabletprofile. Rollbackisclosingthetaskbrowser; no globalinstallation occurred.
+Tablet task root:
+`/home/tablet/gpt-6.2-astra-ipad_branch_instrument-wtruby-20261128`
 
-RawCPU/RAM/GPU sampling is1Hz;GPUfrequency/jobs proveactivity, notcalibratedbusypercentage. SummedRSSduplicates sharedpages. Compareexactsource/runtime/profiles/cache policies andactualKMSframes. EverynewtestrequiresafreshindependenttestreviewerandoneGPUworkloadatatime.
+- Final graphics output: `results/aquarium-fs-route-v2-httpwarm2`; source-side copy: `graphics-final/device`.
+- Clean media outputs: `results/debian-vaapi-v3-h264-timed` and `results/debian-vaapi-v3-hevc-clean`.
+- Private GPU worktree: Ruby artifact root plus `wsi-diag/src`, branch `gpt-6.2-astra-ultra-ipad_geometry_final_iteration-chromewebgpufix`. Despite the historical directory name, final `3a64d88c` contains only current-pass sampling and metadata fixes on R62. It has no WSI timing patch or CSB growth.
+- Private VA repository: Ruby artifact root plus `vaapi-fix/libva-v4l2_request-cac6ece0e23ac1f944dd3af266680aff0c3184df`, branch `gpt-6.2-astra-ultra-ipad_vaapi_producer_sync_fix-chromewebgpufix`. Functional V1 is `6660c2f`, V3 is `4aef5760`, and final documentation is `603fe83`.
+
+System driver and browser packages remain unchanged. [Replay launcher](replay/gpt-6.2-astra-ipad_authorized_executor-web-launch.sh), [pinned profile](replay/gpt-6.2-astra-ipad_authorized_executor-r62-profile.env), and [exact patch/parent manifest](replay/source-manifest.json) are tracked in the main repository.
+
+The new launcher passed shell syntax and independent static review. It was **not copied to or rerun on the tablet** after connection loss. Media defaults to R62 plus VA V3; compiler V2 is an explicit Aquarium-only opt-in. Convenience MP4 launch differs from the timed harness; `measure` opens the verified player for the supplied CDP runner. The wrapper verifies DSO/profile hashes and ICD resolution, clears inherited trace/device selectors, and uses a separate tablet profile. Rollback is closing the task browser; no global installation occurred.
+
+Raw CPU, RAM and GPU samples are at 1 Hz. Frequency and retired jobs establish activity, not calibrated GPU busy percentage. Summed RSS duplicates shared pages. Preserve exact source/runtime/profile/cache identities and real KMS evidence. Every new test needs a fresh independent reviewer and one GPU-heavy workload at a time.
