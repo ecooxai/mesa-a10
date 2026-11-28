@@ -64,3 +64,19 @@ to the following directories, instead refer the user to the linked page:
 - For the current empty-dispatch allocation experiment, prove the strict compiler
   path with its G9P_PIPELOG text marker and ordinary API completion. Keep source,
   immutable build provenance and hardware validation status distinct.
+
+## Current native and media verification task (2026-11-28)
+
+- Active branch: `gpt-6.2-astra-ultra-chromewebgpufix-20261128`, starting at `056e9813`.
+- Current user scope: available Mesa/Vulkan correctness tests, physical-display vkmark,
+  Chromium 1080p H.264 and HEVC hardware decode, and 10,000-fish WebGL Aquarium
+  at sustained 15 FPS or better. Use `tablet` on Xorg `:0`.
+- The current user requests fresh GPT-6.2 Astra Ultra specialists. One executor
+  holds the full task context; narrowly scoped fresh agents review each test phase.
+- Preserve the existing installed stack for baseline measurements, record exact
+  driver provenance, and keep experimental revisions selected per process.
+- Existing work on Aurora WM is independent. Do not edit its repository or
+  restart its services for this task; record competing workloads and invalidate
+  measurements if the display/session changes during a run.
+- Keep test and build timings, one-second telemetry, honest suite coverage and
+  raw evidence under `../webgpu/test-artifacts/`. Update `agent/continue.md`.
