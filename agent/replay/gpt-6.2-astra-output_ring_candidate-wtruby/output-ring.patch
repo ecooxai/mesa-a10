@@ -1,0 +1,202 @@
+From 333fb2fc2fc3273186b68830d701ba55f03d3719 Mon Sep 17 00:00:00 2001
+From: ecoo <you@example.com>
+Date: Sat, 28 Nov 2026 07:58:25 -0800
+Subject: [PATCH] Allow a process to select its compressed OUTPUT ring depth
+
+Generated-by: LLM
+---
+ README             |  9 +++++++++
+ src/context.c      | 43 +++++++++++++++++++++++++++++++++++--------
+ src/decode.c       | 13 ++++++++++++-
+ src/v4l2_request.h |  9 ++++++---
+ 4 files changed, 62 insertions(+), 12 deletions(-)
+
+diff --git a/README b/README
+index 381c514..4d9ae85 100644
+--- a/README
++++ b/README
+@@ -50,6 +50,15 @@ Environment variables:
+       all /dev/media* nodes are scanned for video interfaces that
+       advertise V4L2_BUF_CAP_SUPPORTS_REQUESTS.
+ 
++  LIBVA_V4L2_REQUEST_OUTPUT_BUFFERS=2|3|4
++      Select the compressed bitstream ring depth per decode context. Use an
++      exact single digit. The default is 4, including for malformed values.
++      When set, the driver logs the effective request, number of kernel
++      buffers created and usable slots at startup, then each new peak in
++      queued (QBUF until DQBUF) OUTPUT slots. Drivers can reserve extra
++      buffers and a larger bitstream can grow a slot later. This setting
++      does not change CAPTURE surfaces or bitstream buffer size.
++
+   V4L2R_NO_CONVERT=1
+       Disable detection and use of the mem2mem format converter. Streams
+       that decode to a format nothing can consume (10-bit NV15) are then
+diff --git a/src/context.c b/src/context.c
+index ed3466b..40b843b 100644
+--- a/src/context.c
++++ b/src/context.c
+@@ -193,8 +193,19 @@ static void output_buffer_cleanup(struct v4l2r_context *ctx,
+ 	}
+ }
+ 
+-/* Create and map one OUTPUT buffer; sizeimage overrides the size from the
+- * queue format when nonzero (used to grow buffers mid-stream). */
++/* Exact single-digit selector; malformed or absent values use the default. */
++static unsigned int requested_output_buffers(const char *value)
++{
++	if (value && value[0] >= '2' && value[0] <= '0' + V4L2R_MAX_OUTPUT_BUFFERS &&
++	    value[1] == '\0')
++		return value[0] - '0';
++
++	return V4L2R_MAX_OUTPUT_BUFFERS;
++}
++
++/* Request one OUTPUT buffer and map the first granted index. Return the
++ * actual number of kernel buffers created, including any extra reservations.
++ * A nonzero sizeimage grows this slot to hold a larger bitstream. */
+ static int output_buffer_setup(struct v4l2r_context *ctx,
+ 			       struct v4l2r_output_buffer *output,
+ 			       uint32_t sizeimage)
+@@ -223,6 +234,11 @@ static int output_buffer_setup(struct v4l2r_context *ctx,
+ 		return -errno;
+ 	}
+ 
++	if (!buffers.count) {
++		v4l2r_log("driver created zero OUTPUT buffers\n");
++		return -ENOSPC;
++	}
++
+ 	/* The queued_output/queued_request bitmasks track buffers by index. */
+ 	if (buffers.index >= 32)
+ 		return -ENOSPC;
+@@ -268,7 +284,7 @@ static int output_buffer_setup(struct v4l2r_context *ctx,
+ 	v4l2r_trace("allocated OUTPUT buffer #%u (%u bytes)\n",
+ 		  output->index, output->size);
+ 
+-	return 0;
++	return buffers.count;
+ }
+ 
+ /*
+@@ -851,7 +867,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
+ 	struct v4l2r_config *config;
+ 	struct v4l2r_context *ctx;
+ 	struct v4l2_capability capability = {0};
+-	unsigned int capabilities;
++	unsigned int capabilities, requested, created = 0;
++	const char *output_setting;
+ 	uint32_t buffersize;
+ 	VAContextID id;
+ 	VAStatus status;
+@@ -880,7 +897,7 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
+ 	ctx->video_fd = -1;
+ 	ctx->media_fd = -1;
+ 	pthread_mutex_init(&ctx->mutex, NULL);
+-	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
++	for (unsigned int i = 0; i < V4L2R_MAX_OUTPUT_BUFFERS; i++)
+ 		ctx->output[i].request_fd = -1;
+ 
+ 	/* Video processing contexts drive the format converter instead of a
+@@ -938,7 +955,7 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
+ 		 * exceed a quarter of the raw size, and the buffers grow on
+ 		 * demand (v4l2r_output_buffer_grow) - pre-booking the raw
+ 		 * frame size would pin tens of megabytes of CMA per 4K
+-		 * context across the 4-buffer ring. */
++		 * context across the bitstream ring. */
+ 		buffersize = ctx->picture_width * ctx->picture_height / 4;
+ 		if (buffersize < 1024 * 1024)
+ 			buffersize = 1024 * 1024;
+@@ -1013,14 +1030,24 @@ next:
+ 		  ctx->codec->name, decoder->video_path, decoder->card,
+ 		  decoder->media_path);
+ 
+-	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++) {
++	output_setting = getenv("LIBVA_V4L2_REQUEST_OUTPUT_BUFFERS");
++	requested = requested_output_buffers(output_setting);
++	ctx->report_output_ring = output_setting != NULL;
++	for (unsigned int i = 0; i < requested; i++) {
+ 		ret = output_buffer_setup(ctx, &ctx->output[i], 0);
+ 		if (ret < 0) {
+ 			status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 			goto fail;
+ 		}
++		created += ret;
++		ctx->nb_outputs++;
+ 	}
+ 
++	if (ctx->report_output_ring)
++		v4l2r_log("OUTPUT ring %s fd=%d requested=%u returned=%u usable=%u\n",
++			  ctx->codec->name, ctx->video_fd, requested, created,
++			  ctx->nb_outputs);
++
+ 	/* Bind the passed render targets up front when given; any other
+ 	 * surface gets bound on first use. */
+ 	for (int i = 0; i < num_render_targets; i++) {
+@@ -1064,7 +1091,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
+ 	v4l2r_convert_destroy(ctx);
+ 	v4l2r_vpp_destroy(ctx);
+ 
+-	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
++	for (unsigned int i = 0; i < V4L2R_MAX_OUTPUT_BUFFERS; i++)
+ 		output_buffer_cleanup(ctx, &ctx->output[i]);
+ 
+ 	for (unsigned int i = 0; i < ctx->nb_captures; i++)
+diff --git a/src/decode.c b/src/decode.c
+index 3842322..404a9bb 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -136,6 +136,15 @@ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
+ 
+ 	if (V4L2_TYPE_IS_OUTPUT(buffer->type)) {
+ 		ctx->queued_output |= 1u << buffer->index;
++		if (ctx->report_output_ring) {
++			unsigned int outstanding = __builtin_popcount(ctx->queued_output);
++
++			if (outstanding > ctx->output_high_water) {
++				ctx->output_high_water = outstanding;
++				v4l2r_log("OUTPUT ring %s fd=%d queued high-water=%u\n",
++					  ctx->codec->name, ctx->video_fd, outstanding);
++			}
++		}
+ 		v4l2r_trace("QBUF OUTPUT  #%u -> CAPTURE #%d (request %d)\n",
+ 			  buffer->index, (int)buffer->timestamp.tv_usec - 1,
+ 			  buffer->request_fd);
+@@ -420,7 +429,9 @@ static struct v4l2r_output_buffer *next_output(struct v4l2r_context *ctx)
+ 
+ 	index = ctx->next_output;
+ 	output = &ctx->output[index];
+-	ctx->next_output = (index + 1) % V4L2R_OUTPUT_BUFFERS;
++	ctx->next_output = index + 1;
++	if (ctx->next_output == ctx->nb_outputs)
++		ctx->next_output = 0;
+ 
+ 	if (ctx->queued_output)
+ 		dequeue_completed_buffers(ctx, ctx->output_format.type);
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 8863f6f..3d57846 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -58,8 +58,8 @@ static inline uint64_t v4l2r_now_ns(void)
+ #define V4L2R_MAX_DECODERS		8
+ #define V4L2R_MAX_PIXELFORMATS		16
+ 
+-/* Number of OUTPUT (bitstream) buffers in the per-context circular queue. */
+-#define V4L2R_OUTPUT_BUFFERS		4
++/* Default and maximum number of slots in the circular bitstream queue. */
++#define V4L2R_MAX_OUTPUT_BUFFERS		4
+ /* Largest CAPTURE buffer count we can track in the queued bitmask. With a
+  * per-frame buffer pool the count reaches roughly the client's live surface
+  * count plus the pipeline depth, so keep headroom up to the 64-bit bitmask. */
+@@ -302,8 +302,11 @@ struct v4l2r_context {
+ 	 */
+ 	enum v4l2_memory capture_memory;
+ 
+-	struct v4l2r_output_buffer output[V4L2R_OUTPUT_BUFFERS];
++	struct v4l2r_output_buffer output[V4L2R_MAX_OUTPUT_BUFFERS];
++	uint8_t nb_outputs;
+ 	uint8_t next_output;
++	bool report_output_ring;
++	uint8_t output_high_water;
+ 	uint32_t queued_output;
+ 	uint32_t queued_request;
+ 	uint64_t queued_capture;

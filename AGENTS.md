@@ -94,3 +94,8 @@ Tablet SSH/CDP was lost after 12:27:40 UTC. Final CPU-log retrieval and task-bro
 Current branch `gpt-6.2-astra-ultra-branch_fixture_setup-chromewebgpufix` starts at `7260b3efe`. The new request opens both codec files and the complete Aquarium together in one visible Chromium tab on Xorg display `:0` as `tablet`. Follow the current handoff for recovery evidence, the fixture manifest and the live kernel/allocator guard. Use fresh independent testers and capture one-second resource samples. Keep the two pre-existing untracked backup files and unrelated display processes intact.
 
 Guard iteration 2 records historical faults separately and observes a fresh journal cursor through idle and each isolated run. Use the versioned root-owned observer documented in the current handoff. Its cgroup contains only the owned browser and capture helper, running as tablet.
+
+The isolated compressed OUTPUT-ring candidate is documented in
+agent/qa/gpt-6.2-astra-output_ring_candidate-wtruby.md. Keep private Chromium
+and VA selection per process, verify the exact DSO and requested/returned
+counts, and retain the deployed V3 library as the baseline.

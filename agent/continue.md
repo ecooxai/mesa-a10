@@ -19,3 +19,13 @@ The [iteration 2 guard report](qa/gpt-6.2-astra-guard_iteration2-wtruby-policy.m
 ## Setup verification
 
 Ruby ffprobe verified both resolutions contain H.264 High and HEVC Main in yuv420p at 30/1 FPS, starting at zero, lasting 10.0 seconds each. The harness passed Node syntax checking and the monitor passed Python syntax and a two-second host schema/timing smoke check. Host samples were spaced 1.000 seconds apart. Source retrieval plus primary media encoding took 22 seconds, 360p encoding took 6 seconds, and packaging, deployment and verification took 15 seconds. No build or workload was launched by the setup agent. The browser runtime, hardware attribution and rendered appearance require test evidence.
+
+## Private VA OUTPUT-ring source candidate
+
+The [source/build report](qa/gpt-6.2-astra-output_ring_candidate-wtruby.md)
+records the opt-in ring selector, actual count handling, host fault test,
+resource measurements and immutable ARM64 DSO. Functional private VA commit
+333fb2fc2fc3273186b68830d701ba55f03d3719 builds on deployed producer-sync V3.
+The candidate preserves four slots by default. Explicit values 2, 3 and 4
+enable low-volume occupancy records. A separate guarded hardware comparison
+owns functional, memory-pressure and performance qualification.
