@@ -121,7 +121,12 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
    STATIC_ASSERT(ROGUE_VDMCTRL_GUARD_SIZE_DEFAULT ==
                  ROGUE_CDMCTRL_GUARD_SIZE_DEFAULT);
 
-   result = pvr_bo_alloc(csb->device,
+   /* Segments are recycled through the device BO cache; pvr_csb_finish()
+    * gives them back.
+    */
+   STATIC_ASSERT(PVR_CMD_BUFFER_CSB_BO_SIZE == PVR_BO_CACHE_BO_SIZE);
+
+   result = pvr_bo_cache_alloc(csb->device,
                          csb->device->heaps.general_heap,
                          PVR_CMD_BUFFER_CSB_BO_SIZE,
                          cache_line_size,
