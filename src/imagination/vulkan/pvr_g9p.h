@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "vk_log.h"
 
+struct pvr_buffer;
 struct pvr_cmd_buffer;
 struct pvr_compute_pipeline;
 struct pvr_device;
@@ -210,6 +211,9 @@ bool PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pv
                                     struct pvr_image *dst, VkFormat dst_format,
                                     VkImageLayout dst_layout, const VkImageResolve2 *region,
                                     bool check_only);
+bool PVR_PER_ARCH(g9p_meta_readback)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                                     VkImageLayout src_layout, struct pvr_buffer *dst,
+                                     const VkBufferImageCopy2 *region);
 
 #   define pvr_arch_g9p_transfer_submit PVR_PER_ARCH(g9p_transfer_submit)
 #   define pvr_arch_g9p_meta_init PVR_PER_ARCH(g9p_meta_init)
@@ -219,6 +223,7 @@ bool PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pv
 #   define pvr_arch_g9p_meta_clear_color PVR_PER_ARCH(g9p_meta_clear_color)
 #   define pvr_arch_g9p_meta_upload PVR_PER_ARCH(g9p_meta_upload)
 #   define pvr_arch_g9p_meta_resolve PVR_PER_ARCH(g9p_meta_resolve)
+#   define pvr_arch_g9p_meta_readback PVR_PER_ARCH(g9p_meta_readback)
 #   define pvr_arch_g9p_pack_image_view PVR_PER_ARCH(g9p_pack_image_view)
 #   define pvr_arch_g9p_pack_image_view_plane PVR_PER_ARCH(g9p_pack_image_view_plane)
 #   define pvr_arch_g9p_pack_sampler PVR_PER_ARCH(g9p_pack_sampler)

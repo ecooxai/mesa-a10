@@ -528,6 +528,37 @@ bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
    return true;
 }
 
+/*
+ * G9P: point a linear single-level colour image (made by vk_meta_create_image()) at a
+ * buffer's memory, rows packed: the GPU readback's render target
+ * (g9p_meta_readback()). The image's own layout must be the buffer's, row pitch
+ * width * texel size, which holds when the width is a multiple of the PBE's stride
+ * alignment; it must fit in the available bytes. No vma of its own.
+ */
+bool pvr_image_g9p_alias_buffer(struct pvr_image *alias, pvr_dev_addr_t addr,
+                                uint64_t available)
+{
+   if (alias->memlayout != PVR_MEMLAYOUT_LINEAR || alias->plane_count != 1 ||
+       alias->vk.samples != VK_SAMPLE_COUNT_1_BIT || alias->vk.mip_levels != 1 ||
+       alias->vk.array_layers != 1 || alias->vk.image_type != VK_IMAGE_TYPE_2D || !addr.addr)
+      return false;
+
+   const struct pvr_image_plane *a = &alias->planes[0];
+   const uint64_t row = (uint64_t)vk_format_get_blocksize(alias->vk.format) * alias->vk.extent.width;
+
+   if (a->physical_extent.width != alias->vk.extent.width ||
+       a->physical_extent.height != alias->vk.extent.height || a->offset != 0 ||
+       a->mip_levels[0].offset != 0 || a->mip_levels[0].pitch != row ||
+       a->mip_levels[0].size != row * alias->vk.extent.height ||
+       a->mip_levels[0].size > available)
+      return false;
+
+   alias->vma = NULL;
+   alias->import_offset = 0;
+   alias->dev_addr = addr;
+   return true;
+}
+
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
    if (unlikely(device->bo_log))

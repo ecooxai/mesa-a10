@@ -1772,6 +1772,129 @@ PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_ima
 }
 
 /*
+ * Image to buffer copies drawn by the GPU, opt in with G9P_GPU_READBACK=1 (off by
+ * default until measured on the device). Chromium with --disable-vulkan-surface reads
+ * every composited frame back with vkCmdCopyImageToBuffer (Skia's readPixels) and the
+ * CPU path runs it at submit: vkQueueSubmit waits there for all the GPU work before it
+ * and then copies the whole frame from one write-combined mapping to another, before
+ * Skia's own memcpy reads it a second time. Here the copy is a render into a linear image
+ * over the buffer's memory (pvr_image_g9p_alias_buffer()): vk_meta's nearest 1:1 blit,
+ * recorded after the render that drew the source, as fragment jobs run in order (as
+ * g9p_meta_resolve()), and the submit does not wait.
+ *
+ * Only what is exact and needs no masking: 8-bit UNORM RGBA/BGRA (no sRGB round trip),
+ * colour, level 0 of a single-layer 2D image the GPU samples, packed rows whose pitch the
+ * PBE can take (the width a multiple of 16 texels: 64-byte units), the copy's rectangle
+ * the whole render target (so no texel outside the region is stored), at least 4x4, and a
+ * page-aligned destination (the PBE's base alignment is not known, page alignment is what
+ * Skia's buffers have). The rest stays on the CPU, region by region.
+ */
+static bool
+g9p_gpu_readback_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0) {
+      const char *v = getenv("G9P_GPU_READBACK");
+
+      enabled = v && *v && strcmp(v, "0") != 0;
+   }
+   return enabled;
+}
+
+bool
+PVR_PER_ARCH(g9p_meta_readback)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                                VkImageLayout src_layout, struct pvr_buffer *dst,
+                                const VkBufferImageCopy2 *region)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const VkImageSubresourceLayers *ss = &region->imageSubresource;
+   const VkFormat format = src->vk.format;
+
+   if (!g9p_gpu_readback_enabled() || !device->meta_ready)
+      return false;
+   if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM)
+      return false;
+   if (!g9p_meta_image_ok(device, src, format, false) || src->plane_count != 1)
+      return false;
+   if (ss->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ss->mipLevel != 0 ||
+       ss->baseArrayLayer != 0 || vk_image_subresource_layer_count(&src->vk, ss) != 1 ||
+       region->imageOffset.z != 0 || region->imageExtent.depth != 1)
+      return false;
+
+   const uint32_t w = region->imageExtent.width, h = region->imageExtent.height;
+
+   if (w < 4 || h < 4 || w % 16 != 0 || region->imageOffset.x < 0 || region->imageOffset.y < 0 ||
+       region->imageOffset.x + w > src->vk.extent.width ||
+       region->imageOffset.y + h > src->vk.extent.height)
+      return false;
+   /* packed rows: the render target is exactly the region */
+   if ((region->bufferRowLength && region->bufferRowLength != w) ||
+       (region->bufferImageHeight && region->bufferImageHeight != h))
+      return false;
+   if (!dst->dev_addr.addr || region->bufferOffset >= dst->vk.size)
+      return false;
+
+   const pvr_dev_addr_t addr = PVR_DEV_ADDR_OFFSET(dst->dev_addr, region->bufferOffset);
+
+   if (addr.addr % 4096 != 0)
+      return false;
+
+   const VkImageCreateInfo alias_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = { w, h, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage alias_handle;
+
+   /* destroyed with the command buffer's other meta objects, when it is reset or freed */
+   if (vk_meta_create_image(&cmd_buffer->vk, &device->meta, &alias_info, &alias_handle) != VK_SUCCESS)
+      return false;
+
+   struct pvr_image *alias = pvr_image_from_handle(alias_handle);
+
+   if (!pvr_image_g9p_alias_buffer(alias, addr, dst->vk.size - region->bufferOffset) ||
+       !g9p_meta_image_ok(device, alias, format, true))
+      return false;
+
+   const VkImageBlit2 blit_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffsets = { { region->imageOffset.x, region->imageOffset.y, 0 },
+                      { region->imageOffset.x + (int32_t)w, region->imageOffset.y + (int32_t)h, 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstOffsets = { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } },
+   };
+   const VkBlitImageInfo2 blit = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = pvr_image_to_handle(src),
+      .srcImageLayout = src_layout,
+      .dstImage = alias_handle,
+      .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &blit_region,
+      .filter = VK_FILTER_NEAREST,
+   };
+
+   if (!PVR_PER_ARCH(g9p_meta_blit)(cmd_buffer, &blit))
+      return false;
+   /* written by the GPU from now on, as a storage buffer's (vertex realignment waits) */
+   dst->g9p_gpu_written = true;
+   if (getenv("G9P_RESOLVE_LOG"))
+      fprintf(stderr, "g9p: GPU readback %s %ux%u at %d,%d -> +%" PRIu64 "\n", vk_Format_to_str(format),
+              w, h, region->imageOffset.x, region->imageOffset.y, (uint64_t)region->bufferOffset);
+   return true;
+}
+
+/*
  * Buffer to image uploads drawn by the GPU: one point per texel, the vertex shader fetching
  * the texel as its attribute and handing it to the fragment shader unchanged (flat, raw
  * bits through a same-size uint view). The CPU path writes the image in place, so it waits

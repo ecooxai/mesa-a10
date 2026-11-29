@@ -186,4 +186,7 @@ bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
                                  const struct pvr_image *src,
                                  uint32_t layer);
 
+bool pvr_image_g9p_alias_buffer(struct pvr_image *alias, pvr_dev_addr_t addr,
+                                uint64_t available);
+
 #endif /* PVR_IMAGE_H */

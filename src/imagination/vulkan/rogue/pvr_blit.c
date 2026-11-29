@@ -1334,6 +1334,12 @@ void pvr_rogue_CmdCopyImageToBuffer2(
    for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
       const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[i];
 
+      /* G9P: drawn by the GPU where it can and G9P_GPU_READBACK=1 (pvr_arch_g9p_transfer.c) */
+      if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
+          pvr_arch_g9p_meta_readback(cmd_buffer, src, pCopyImageToBufferInfo->srcImageLayout, dst,
+                                     region))
+         continue;
+
       const VkResult result = pvr_copy_image_to_buffer_region(cmd_buffer,
                                                               src,
                                                               dst->dev_addr,
