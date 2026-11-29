@@ -33,6 +33,7 @@
 #include "util/bitset.h"
 
 #include "util/format/u_format.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/os_time.h"
@@ -135,6 +136,116 @@ row_offset(const struct surface *s, unsigned y)
    if (s->twiddled)
       return (size_t)twiddle(0, y, s->width, s->height) * s->bpp;
    return (size_t)y * s->stride * s->bpp;
+}
+
+/*
+ * Block access to the GPU's memory. The CPU maps it write-combined, i.e.
+ * uncached: every load is a bus transaction of its own, so texel-sized loads
+ * scattered over a twiddled surface crawl (a 1024x1024 four-sample resolve
+ * took about 300 ms). The bytes a block of texels spans are copied out with
+ * one memcpy instead, which streams them in wide sequential loads, and the
+ * texels are gathered from that cached copy; writes go out the same way.
+ */
+#define G9P_BLOCK_BYTES 16384
+
+/*
+ * The side of the aligned squares of texels that a twiddled surface keeps
+ * contiguous (their x and y bits are the index's lowest ones while both
+ * dimensions have bits): a power of two no larger than either padded
+ * dimension, and at most G9P_BLOCK_BYTES of texel_bytes each.
+ */
+static unsigned
+twiddled_block_side(const struct surface *s, unsigned texel_bytes)
+{
+   unsigned side = MIN2(util_next_power_of_two(MAX2(s->width, 1)),
+                        util_next_power_of_two(MAX2(s->height, 1)));
+
+   while (side > 1 && (size_t)side * side * texel_bytes > G9P_BLOCK_BYTES)
+      side /= 2;
+   return side;
+}
+
+/* The offsets of the columns x0 + i * step, i < n */
+static void
+column_offsets(const struct surface *s, unsigned x0, unsigned step, unsigned n, size_t *out)
+{
+   for (unsigned i = 0; i < n; i++)
+      out[i] = column_offset(s, x0 + i * step);
+}
+
+/* The offsets of the rows y0 + i * step, i < n */
+static void
+row_offsets(const struct surface *s, unsigned y0, unsigned step, unsigned n, size_t *out)
+{
+   for (unsigned i = 0; i < n; i++)
+      out[i] = row_offset(s, y0 + i * step);
+}
+
+static inline void
+copy_texel(uint8_t *restrict to, const uint8_t *restrict from, unsigned bytes)
+{
+   switch (bytes) {
+   case 1:
+      *to = *from;
+      break;
+   case 2:
+      memcpy(to, from, 2);
+      break;
+   case 4:
+      memcpy(to, from, 4);
+      break;
+   case 8:
+      memcpy(to, from, 8);
+      break;
+   case 16:
+      memcpy(to, from, 16);
+      break;
+   default:
+      memcpy(to, from, bytes);
+      break;
+   }
+}
+
+/*
+ * in (row after row, bpp bytes each) into the texels [x0, x1) x [y0, y1) of
+ * a mapping (rows[] and cols[] are the offsets of its rows and columns): a
+ * linear surface a row at a time. A twiddled block that is all the bytes
+ * it spans is scattered in scratch and written in one piece; the other
+ * texels between a block's first and last must not be written, so a partial
+ * block goes a texel at a time.
+ */
+static void
+write_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
+            unsigned x1, unsigned y0, unsigned y1, unsigned bpp, uint8_t *scratch,
+            const uint8_t *in)
+{
+   const size_t lo = rows[y0] + cols[x0];
+   const size_t span = rows[y1 - 1] + cols[x1 - 1] + bpp - lo;
+   const size_t row_bytes = (size_t)(x1 - x0) * bpp;
+
+   if (!s->twiddled) {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes)
+         memcpy(s->base + rows[y] + cols[x0], in, row_bytes);
+   } else if (span == row_bytes * (y1 - y0) && span <= G9P_BLOCK_BYTES) {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes) {
+         const size_t row = rows[y] - lo;
+
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(scratch + (row + cols[x]), in + (size_t)(x - x0) * bpp, bpp);
+      }
+      memcpy(s->base + lo, scratch, span);
+   } else {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes)
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(s->base + rows[y] + cols[x], in + (size_t)(x - x0) * bpp, bpp);
+   }
+}
+
+/* The end of the block of side texels (aligned in the surface) that holds start + i, relative to start, at most n */
+static unsigned
+block_end(unsigned start, unsigned i, unsigned side, unsigned n)
+{
+   return MIN2(n, (start + i) / side * side + side - start);
 }
 
 /*
@@ -565,6 +676,262 @@ ms_rect(const VkRect2D *r)
 }
 
 /*
+ * The average of four RGBA8/BGRA8 unorm samples (or RGBX8/BGRX8) as resolve() computes it, a
+ * byte at a time: resolve() unpacks with ubyte_to_float(), sums sample / 4 in sample order and
+ * packs with float_to_ubyte(). The integer (a + b + c + d + 2) >> 2 differs from that in the
+ * last bit for about 4% of random channels (where the float sum lands near a half), so the
+ * float operations are kept: q[] is the unpacked byte / 4 (from the format's own unpack), the
+ * same additions in the same order, and float_to_ubyte() inline. Its multiply-add
+ * (f * 255/256 + 32768) rounds differently fused or not, as the compiler chose for the format
+ * table (clang fuses it on aarch64), so unorm8_check() compares both with util_format on a set
+ * of samples once per format and uses the one that matches, or none.
+ */
+union g9p_fi {
+   float f;
+   uint32_t i;
+};
+
+static ALWAYS_INLINE uint8_t
+unorm8_pack(float f, bool fused)
+{
+   if (!(f > 0.0f))
+      return 0;
+   if (f >= 1.0f)
+      return 255;
+
+   union g9p_fi t;
+
+   if (fused) {
+      t.f = fmaf(f, 255.0f / 256.0f, 32768.0f);
+   } else {
+      const float scaled = f * (255.0f / 256.0f);
+
+      t.f = scaled + 32768.0f;
+   }
+   return (uint8_t)t.i;
+}
+
+/* A pixel's four samples (16 bytes, sample after sample) into one; X formats write 0 in byte 3 */
+static ALWAYS_INLINE void
+unorm8_resolve(const uint8_t *samples, uint8_t *out, const float *q, bool x, bool fused)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      float sum = 0;
+
+      for (unsigned s = 0; s < 4; s++)
+         sum += q[samples[4 * s + c]];
+      out[c] = unorm8_pack(sum, fused);
+   }
+   if (x)
+      out[3] = 0;
+}
+
+enum unorm8_mode {
+   UNORM8_UNKNOWN,
+   UNORM8_FUSED,
+   UNORM8_SPLIT,
+   UNORM8_NONE,
+};
+
+/* unorm8_resolve() against resolve()'s arithmetic through util_format, on pseudo-random samples */
+static enum unorm8_mode
+unorm8_check(enum pipe_format format, const float *q, bool x)
+{
+   enum { N = 1024 };
+   uint8_t *samples = malloc(16 * N + 3 * 4 * N);
+   float *texels = malloc(sizeof(float) * 4 * 5 * N);
+   enum unorm8_mode mode = UNORM8_NONE;
+
+   if (samples && texels) {
+      uint8_t *want = samples + 16 * N, *fused = want + 4 * N, *split = fused + 4 * N;
+      float *sums = texels + 16 * N;
+      uint32_t r = 0x12345678;
+
+      for (unsigned i = 0; i < 16 * N; i++) {
+         r = r * 1664525u + 1013904223u;
+         samples[i] = r >> 24;
+      }
+      util_format_unpack_rgba(format, texels, samples, 4 * N);
+      for (unsigned p = 0; p < N; p++) {
+         for (unsigned c = 0; c < 4; c++) {
+            float sum = 0;
+
+            for (unsigned s = 0; s < 4; s++)
+               sum += texels[16 * p + 4 * s + c] / 4;
+            sums[4 * p + c] = sum;
+         }
+         unorm8_resolve(samples + 16 * p, fused + 4 * p, q, x, true);
+         unorm8_resolve(samples + 16 * p, split + 4 * p, q, x, false);
+      }
+      util_format_pack_rgba(format, want, sums, N);
+      if (!memcmp(want, fused, 4 * N))
+         mode = UNORM8_FUSED;
+      else if (!memcmp(want, split, 4 * N))
+         mode = UNORM8_SPLIT;
+   }
+   free(texels);
+   free(samples);
+   return mode;
+}
+
+/*
+ * The mode of a resolve from format into dst_format, UNORM8_NONE unless they are the same
+ * 8-bit unorm RGBA/BGRA/RGBX/BGRX format whose float arithmetic unorm8_resolve() reproduces;
+ * q[] gets the unpacked bytes / 4.
+ */
+static enum unorm8_mode
+unorm8_mode(enum pipe_format format, enum pipe_format dst_format, float *q, bool *x)
+{
+   static int modes[4];
+   unsigned i;
+
+   if (format != dst_format)
+      return UNORM8_NONE;
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+      i = 0;
+      break;
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      i = 1;
+      break;
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+      i = 2;
+      break;
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      i = 3;
+      break;
+   default:
+      return UNORM8_NONE;
+   }
+   *x = i >= 2;
+   for (unsigned b = 0; b < 256; b++) {
+      const uint8_t texel[4] = { b, b, b, b };
+      float rgba[4];
+
+      util_format_unpack_rgba(format, rgba, texel, 1);
+      q[b] = rgba[0] / 4;
+   }
+
+   int mode = p_atomic_read(&modes[i]);
+
+   if (mode == UNORM8_UNKNOWN) {
+      mode = unorm8_check(format, q, *x);
+      p_atomic_set(&modes[i], mode);
+   }
+   return mode;
+}
+
+/*
+ * resolve() of a twiddled four-sample surface, unscaled, a block at a time.
+ * A pixel's samples are four consecutive texels there: x and y bit 0 are the
+ * index's lowest bits (y first), so sample s, at (2x + (s >> 1), 2y + (s & 1)),
+ * is the pixel's first texel + s. Blocks of pixels within the source's
+ * contiguous squares are copied out of the mapping in one piece; the samples
+ * of a row of pixels are unpacked, averaged and packed together, with
+ * resolve()'s arithmetic unchanged (the same functions, the same order of
+ * float operations), so the results are the same bits. False when the
+ * mapping is not one this handles.
+ */
+static bool
+resolve_blocks(const struct pvr_rect_mapping *m, const struct surface *src,
+               const struct surface *dst, bool first)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height;
+   const unsigned sbpp = src->bpp, dbpp = dst->bpp, pixel = 4 * sbpp;
+   const unsigned sx0 = m->src_rect.offset.x, sy0 = m->src_rect.offset.y;
+   const unsigned side = twiddled_block_side(src, sbpp), pside = side / 2;
+
+   if (!src->twiddled || w != m->src_rect.extent.width || h != m->src_rect.extent.height ||
+       column_offset(src, 1) != 2 * sbpp || row_offset(src, 1) != sbpp || dbpp > pixel ||
+       side < 2)
+      return false;
+   if (!w || !h)
+      return true;
+
+   size_t *tables = malloc(sizeof(size_t) * 2 * (w + h));
+   /* source span, its rows' samples, the destination block, its scatter */
+   const size_t gather_bytes = (size_t)pside * pixel, out_bytes = (size_t)pside * pside * dbpp;
+   uint8_t *bytes = malloc(2 * G9P_BLOCK_BYTES + gather_bytes + out_bytes);
+   /* the samples' channels, the pixels' sums */
+   float *texels = malloc(sizeof(float) * 4 * 5 * pside);
+
+   if (!tables || !bytes || !texels) {
+      free(texels);
+      free(bytes);
+      free(tables);
+      return false;
+   }
+
+   size_t *scols = tables, *dcols = tables + w, *srows = tables + 2 * w, *drows = srows + h;
+   uint8_t *scratch = bytes, *wscratch = bytes + G9P_BLOCK_BYTES;
+   uint8_t *gather = wscratch + G9P_BLOCK_BYTES, *out = gather + gather_bytes;
+   float *sums = texels + 16 * pside;
+
+   float q[256];
+   bool xpad = false;
+   const enum unorm8_mode unorm8 =
+      first ? UNORM8_NONE : unorm8_mode(src->format, dst->format, q, &xpad);
+
+   column_offsets(src, 2 * sx0, 2, w, scols);
+   row_offsets(src, 2 * sy0, 2, h, srows);
+   column_offsets(dst, m->dst_rect.offset.x, 1, w, dcols);
+   row_offsets(dst, m->dst_rect.offset.y, 1, h, drows);
+
+   for (unsigned y0 = 0, y1; y0 < h; y0 = y1) {
+      y1 = block_end(sy0, y0, pside, h);
+      for (unsigned x0 = 0, x1; x0 < w; x0 = x1) {
+         x1 = block_end(sx0, x0, pside, w);
+
+         const unsigned n = x1 - x0;
+         const size_t lo = srows[y0] + scols[x0];
+         const size_t span = srows[y1 - 1] + scols[x1 - 1] + pixel - lo;
+         uint8_t *o = out;
+
+         assert(span <= G9P_BLOCK_BYTES);
+         memcpy(scratch, src->base + lo, span);
+         for (unsigned y = y0; y < y1; y++, o += (size_t)n * dbpp) {
+            const size_t row = srows[y] - lo;
+
+            if (first) {
+               /* sample 0 */
+               for (unsigned x = x0; x < x1; x++)
+                  copy_texel(o + (size_t)(x - x0) * dbpp, scratch + (row + scols[x]), dbpp);
+               continue;
+            }
+            if (unorm8 == UNORM8_FUSED) {
+               for (unsigned x = x0; x < x1; x++)
+                  unorm8_resolve(scratch + (row + scols[x]), o + (size_t)(x - x0) * 4, q, xpad, true);
+               continue;
+            }
+            if (unorm8 == UNORM8_SPLIT) {
+               for (unsigned x = x0; x < x1; x++)
+                  unorm8_resolve(scratch + (row + scols[x]), o + (size_t)(x - x0) * 4, q, xpad, false);
+               continue;
+            }
+            for (unsigned x = x0; x < x1; x++)
+               memcpy(gather + (size_t)(x - x0) * pixel, scratch + (row + scols[x]), pixel);
+            util_format_unpack_rgba(src->format, texels, gather, 4 * n);
+            for (unsigned x = 0; x < n; x++) {
+               for (unsigned c = 0; c < 4; c++) {
+                  float sum = 0;
+
+                  for (unsigned s = 0; s < 4; s++)
+                     sum += texels[16 * x + 4 * s + c] / 4;
+                  sums[4 * x + c] = sum;
+               }
+            }
+            util_format_pack_rgba(dst->format, o, sums, n);
+         }
+         write_block(dst, drows, dcols, x0, x1, y0, y1, dbpp, wscratch, out);
+      }
+   }
+   free(texels);
+   free(bytes);
+   free(tables);
+   return true;
+}
+
+/*
  * Four samples into one: the average, or sample 0 for integers and depth/stencil. Nearest
  * for a scaled mapping, as a resolve has none in Vulkan.
  */
@@ -572,6 +939,9 @@ static void
 resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
 {
    const bool first = util_format_is_pure_integer(src->format) || util_format_is_depth_or_stencil(src->format);
+
+   if (resolve_blocks(m, src, dst, first))
+      return;
 
    for (unsigned y = 0; y < m->dst_rect.extent.height; y++) {
       const unsigned sy = m->src_rect.offset.y + y * m->src_rect.extent.height / m->dst_rect.extent.height;
