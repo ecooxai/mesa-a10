@@ -102,6 +102,17 @@ static bool g9p_upload_blocks_on(const struct pvr_device *device)
    return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p);
 }
 
+/* G9P_TIME: draw recording time per command buffer; read once, as the
+ * clock is read around every draw only with it */
+static bool g9p_timing(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("G9P_TIME") != NULL;
+   return on;
+}
+
 static bool g5p_upload_blocks_on(const struct pvr_device *device)
 {
    return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) || g9p_upload_blocks_on(device);
@@ -9974,10 +9985,11 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
       result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
       if (result == VK_SUCCESS)
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result != VK_SUCCESS)
@@ -10060,10 +10072,11 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
       if (result == VK_SUCCESS)
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result != VK_SUCCESS)
@@ -10132,10 +10145,11 @@ g9p_cmd_draw_indirect(struct pvr_cmd_buffer *cmd_buffer, struct pvr_buffer *buff
       }
       state->draw_state.base_instance = 0;
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result == VK_SUCCESS && ind.hdr)
@@ -11555,7 +11569,7 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
    if (result != VK_SUCCESS)
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-   if (cmd_buffer->g9p_draw_count && getenv("G9P_TIME"))
+   if (cmd_buffer->g9p_draw_count && g9p_timing())
       fprintf(stderr, "g9p: recorded %u draws in %" PRIu64 " us\n", cmd_buffer->g9p_draw_count,
               cmd_buffer->g9p_draw_ns / 1000);
    cmd_buffer->g9p_draw_ns = 0;
