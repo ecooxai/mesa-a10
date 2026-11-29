@@ -207,12 +207,44 @@ copy_texel(uint8_t *restrict to, const uint8_t *restrict from, unsigned bytes)
 }
 
 /*
- * in (row after row, bpp bytes each) into the texels [x0, x1) x [y0, y1) of
- * a mapping (rows[] and cols[] are the offsets of its rows and columns): a
- * linear surface a row at a time. A twiddled block that is all the bytes
- * it spans is scattered in scratch and written in one piece; the other
- * texels between a block's first and last must not be written, so a partial
- * block goes a texel at a time.
+ * The texels [x0, x1) x [y0, y1) of a mapping (rows[] and cols[] are the
+ * offsets of its rows and columns) into out, row after row, bpp bytes each:
+ * a linear surface a row at a time; a twiddled one through scratch
+ * (G9P_BLOCK_BYTES) when the bytes the block spans fit it, as a block within
+ * an aligned twiddled_block_side() square does, else a texel at a time.
+ */
+static void
+read_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
+           unsigned x1, unsigned y0, unsigned y1, unsigned bpp, uint8_t *scratch, uint8_t *out)
+{
+   const size_t lo = rows[y0] + cols[x0];
+   const size_t span = rows[y1 - 1] + cols[x1 - 1] + bpp - lo;
+   const size_t row_bytes = (size_t)(x1 - x0) * bpp;
+
+   if (!s->twiddled) {
+      for (unsigned y = y0; y < y1; y++, out += row_bytes)
+         memcpy(out, s->base + rows[y] + cols[x0], row_bytes);
+   } else if (span <= G9P_BLOCK_BYTES) {
+      memcpy(scratch, s->base + lo, span);
+      for (unsigned y = y0; y < y1; y++, out += row_bytes) {
+         const size_t row = rows[y] - lo;
+
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(out + (size_t)(x - x0) * bpp, scratch + (row + cols[x]), bpp);
+      }
+   } else {
+      for (unsigned y = y0; y < y1; y++, out += row_bytes)
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(out + (size_t)(x - x0) * bpp, s->base + rows[y] + cols[x], bpp);
+   }
+}
+
+/*
+ * read_block() the other way: in (row after row) into the texels
+ * [x0, x1) x [y0, y1) of a mapping, a linear surface a row at a time. A
+ * twiddled block that is all the bytes it spans is scattered in scratch and
+ * written in one piece; the other texels between a block's first and last
+ * must not be written, so a partial block goes a texel at a time.
  */
 static void
 write_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
@@ -377,6 +409,56 @@ copy_ds_aspect(const struct pvr_rect_mapping *m, const struct surface *src,
    }
 }
 
+/*
+ * copy() of a format into itself, unscaled and unflipped, from or to a
+ * twiddled surface: a block at a time, the blocks aligned to the source's
+ * contiguous squares when it is twiddled (reading the mapping is the slow
+ * part), else to the destination's. Chromium reads its frame back from a
+ * twiddled image every frame (vkCmdCopyImageToBuffer), a texel-sized
+ * uncached load per texel before. False when out of memory.
+ */
+static bool
+copy_blocks(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height, bpp = dst->bpp;
+   const struct surface *t = src->twiddled ? src : dst;
+   const VkOffset2D origin = src->twiddled ? m->src_rect.offset : m->dst_rect.offset;
+   const unsigned side = twiddled_block_side(t, bpp);
+
+   if (!w || !h)
+      return true;
+
+   size_t *tables = malloc(sizeof(size_t) * 2 * (w + h));
+   /* the source span, the block, the destination's scatter */
+   uint8_t *bytes = malloc(3 * G9P_BLOCK_BYTES);
+
+   if (!tables || !bytes) {
+      free(bytes);
+      free(tables);
+      return false;
+   }
+
+   size_t *scols = tables, *dcols = tables + w, *srows = tables + 2 * w, *drows = srows + h;
+   uint8_t *block = bytes + G9P_BLOCK_BYTES, *wscratch = block + G9P_BLOCK_BYTES;
+
+   column_offsets(src, m->src_rect.offset.x, 1, w, scols);
+   row_offsets(src, m->src_rect.offset.y, 1, h, srows);
+   column_offsets(dst, m->dst_rect.offset.x, 1, w, dcols);
+   row_offsets(dst, m->dst_rect.offset.y, 1, h, drows);
+
+   for (unsigned y0 = 0, y1; y0 < h; y0 = y1) {
+      y1 = block_end(origin.y, y0, side, h);
+      for (unsigned x0 = 0, x1; x0 < w; x0 = x1) {
+         x1 = block_end(origin.x, x0, side, w);
+         read_block(src, srows, scols, x0, x1, y0, y1, bpp, bytes, block);
+         write_block(dst, drows, dcols, x0, x1, y0, y1, bpp, wscratch, block);
+      }
+   }
+   free(bytes);
+   free(tables);
+   return true;
+}
+
 static void
 copy(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
 {
@@ -437,6 +519,10 @@ copy(const struct pvr_rect_mapping *m, const struct surface *src, const struct s
          }
       }
    }
+
+   if (same && sw == dw && sh == dh && !m->flip_x && !m->flip_y &&
+       (src->twiddled || dst->twiddled) && copy_blocks(m, src, dst))
+      return;
 
    /* each destination column's source and destination offsets */
    size_t *cols = malloc(2 * dw * sizeof(*cols));
