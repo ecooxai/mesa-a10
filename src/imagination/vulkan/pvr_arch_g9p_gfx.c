@@ -549,7 +549,8 @@ g9p_keep_kick(struct pvr_device *device, unsigned words, struct pvr_pds_upload *
  * target 0 took the 4-sample store: noise where WebGL drew, ANGLE's antialiased
  * default framebuffer). G9P has no PBE resolve (no gs_rta_support): every resolve is a
  * transfer resolve after the job (pvr_resolve_unemitted_resolve_attachments(), which
- * looks at all the surfaces). The stored surfaces first, in their order, the resolves
+ * looks at all the surfaces; colour ones are drawn by the GPU after the render where
+ * g9p_meta_resolve() can, from the stored samples). The stored surfaces first, in their order, the resolves
  * after them; the count of the stored. Idempotent.
  */
 static unsigned
