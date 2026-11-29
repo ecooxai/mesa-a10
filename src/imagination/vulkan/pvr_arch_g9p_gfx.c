@@ -2882,15 +2882,18 @@ vs_max_instances(unsigned regs, bool xfb)
    const unsigned fit = MIN2(MAX2(256 / allocated, 4), 32);
    /*
     * Full tasks (32 instances, field 0) for vertex shaders of up to 64
-    * registers, as Rogue's driver gives small vertex outputs: the count is
-    * the vertices one task shades, and 256 register-instances left the
-    * aquarium's fish shader (48 or 52 registers, by run) 4 vertices a task
-    * and its geometry job 12 ms of a 26 ms frame. G9P_VS_MAXINST=32 on every
-    * shader: 35 -> 60 fps (vsync), geometry 3.4 -> 0.9 ms a job, no stall.
-    * Larger shaders (2 instances broke 68-124 registers) and transform
-    * feedback keep the counts their tests settled.
+    * registers are opt in (G9P_VS_FULL_INSTANCES=1). They broke the
+    * register-instance bound measured above: a 14-register shader with 32
+    * instances hangs the geometry job in pvr-tri (448 register-instances;
+    * 8 x 32 = 256 passes), and the full-task build (5eec07ed) hung the
+    * geometry job three times in one 8-tab Chromium soak (aquarium, then
+    * field, after the OOM killer had restarted the GPU process). The aquarium
+    * ran clean with them alone, which is not evidence that 1536
+    * register-instances fit, only that the stall is rhythm dependent.
+    * G9P_VS_OLD_INSTANCES is still accepted and is now the default.
     */
-   const bool full = !xfb && allocated <= 64 && !getenv("G9P_VS_OLD_INSTANCES");
+   const bool full = !xfb && allocated <= 64 && getenv("G9P_VS_FULL_INSTANCES") &&
+                     !getenv("G9P_VS_OLD_INSTANCES");
    const unsigned n = getenv("G9P_VS_MAXINST") ? (unsigned)atoi(getenv("G9P_VS_MAXINST"))
                       : full ? 32u
                       : xfb  ? 1u << util_logbase2(fit)
