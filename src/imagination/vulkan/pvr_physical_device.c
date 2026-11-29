@@ -633,6 +633,18 @@ static bool pvr_physical_device_get_properties(
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
    UNUSED const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
+   /*
+    * 8192 images, framebuffers and viewports: G5P (A9) and G9P (A10). G9P's texture and
+    * render target states hold width - 1 and height - 1 in 14-bit fields (bits 27 and 41,
+    * pvr_arch_g9p_gfx.c g9p_pack_view_plane(), pack_image_state(); 16383 for a sampled
+    * four-sample image of twice the size), the ZLS surface 15 bits each
+    * (g9p_zls_pixels()), the region clip and ISP_RGN count tiles, and the kernel's HWRT
+    * dataset takes the Rogue screen registers, which reach 8192 (rogue_get_render_size_max(),
+    * also what pvr_formats.c reports as maxExtent). Twiddled 8192 chains have 14 levels
+    * (pvr_image.h mip_levels[14]).
+    */
+   const bool apple_8k = PVR_HAS_FEATURE(dev_info, apple_g5p) ||
+                         PVR_HAS_FEATURE(dev_info, apple_g9p);
 
    UNUSED const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
 
@@ -685,13 +697,20 @@ static bool pvr_physical_device_get_properties(
 
       /* G5P: 8192, the Orchard kernel's render-target bound (G5P_RU_MAX_DIM) and inside the A9's
        * 14-bit width/height fields of the texture and PBE states (pvr_g5p_tex_encode.h, g5p_pbe.h) */
-      .maxImageDimension1D = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
-      .maxImageDimension2D = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxImageDimension1D = apple_8k ? 8192U : 4096U,
+      .maxImageDimension2D = apple_8k ? 8192U : 4096U,
       .maxImageDimension3D = pvr_get_texture_extent_max_z(dev_info),
-      .maxImageDimensionCube = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxImageDimensionCube = apple_8k ? 8192U : 4096U,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
-      .maxUniformBufferRange = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 64U * 1024U : 16U * 1024U,
+      /*
+       * G9P: uniform buffers are loaded like storage buffers, through the binding's 64-bit
+       * address plus a 32-bit byte offset (g9p_compile.c emit_mem()); only the first dwords
+       * read at constant offsets are copied into the common store (G9P_VS_BUF_DWORDS,
+       * G9P_FS_BUF_DWORDS), the rest are memory loads, so no 16 KiB window applies
+       */
+      .maxUniformBufferRange = (PVR_HAS_FEATURE(dev_info, apple_g5p) ||
+                                PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 64U * 1024U : 16U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
       .maxPushConstantsSize = 128U,
       .maxMemoryAllocationCount = 4096U,
@@ -779,11 +798,11 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
       .maxViewports = 1U, /* Requires multiViewport */
 
-      .maxViewportDimensions[0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
-      .maxViewportDimensions[1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxViewportDimensions[0] = apple_8k ? 8192U : 4096U,
+      .maxViewportDimensions[1] = apple_8k ? 8192U : 4096U,
       /* at least [-2 * maxViewportDimensions, 2 * maxViewportDimensions - 1] */
-      .viewportBoundsRange[0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? -16384.0f : -8192.0f,
-      .viewportBoundsRange[1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 16383.0f : 8191.0f,
+      .viewportBoundsRange[0] = apple_8k ? -16384.0f : -8192.0f,
+      .viewportBoundsRange[1] = apple_8k ? 16383.0f : 8191.0f,
 
       .viewportSubPixelBits = 0U,
       .minMemoryMapAlignment = pdevice->ws->page_size,
@@ -803,8 +822,8 @@ static bool pvr_physical_device_get_properties(
       .maxInterpolationOffset = 0.5f,
       .subPixelInterpolationOffsetBits = 4U,
 
-      .maxFramebufferWidth = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
-      .maxFramebufferHeight = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxFramebufferWidth = apple_8k ? 8192U : 4096U,
+      .maxFramebufferHeight = apple_8k ? 8192U : 4096U,
       .maxFramebufferLayers = 256U,
 
       /* Note: update nir_shader_compiler_options.max_samples when changing this. */
