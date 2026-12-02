@@ -150,6 +150,12 @@ struct pvr_dynamic_render_info {
    struct pvr_renderpass_hwsetup_render hw_render;
 };
 
+struct g9p_timestamp_write {
+   VkQueryPool query_pool;
+   uint32_t query;
+   bool at_begin;
+};
+
 struct pvr_sub_cmd_gfx {
    /* a vk_meta blit's render pass: transfer work for barriers (pvr_arch_g5p_meta.c) */
    bool g5p_transfer;
@@ -191,6 +197,8 @@ struct pvr_sub_cmd_gfx {
    struct util_dynarray g9p_fills;
    /* G9P: indirect draws' words to fill in when the job is submitted (struct g9p_indirect) */
    struct util_dynarray g9p_indirects;
+   /* G9P: timestamp writes recorded inside a render pass (struct g9p_timestamp_write) */
+   struct util_dynarray g9p_timestamps;
    /*
     * G9P multiview: where each draw that reads the view index names its vertex kick
     * (struct g9p_view_kick), and per view a copy of the control stream with those words

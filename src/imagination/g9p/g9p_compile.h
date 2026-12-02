@@ -166,7 +166,8 @@ struct g9p_vertex_attrib {
 };
 
 /* A colour attachment of the pipeline, as the fragment shader writes it */
-#define G9P_MAX_TARGETS 4
+#define G9P_MAX_HW_TARGETS 4
+#define G9P_MAX_TARGETS 8
 struct g9p_target {
    bool present;
    enum g9p_output output;
@@ -185,6 +186,8 @@ struct g9p_shader {
    /* USC code, a multiple of 64 bytes, ending with the end word */
    uint16_t *code;
    unsigned code_size;
+   /* fragment: max pixel output words referenced by tile reads / end_fragment */
+   unsigned output_words;
 
    /*
     * Storage buffers by common-store slot: buffer k's address is loaded

@@ -24,8 +24,11 @@ replay(const char *path)
    uint64_t size;
    bool ok = false;
 
+   memset(&args, 0, sizeof(args));
    if (!f || fread(head, sizeof(head), 1, f) != 1 || head[0] != G9P_CAPTURE_MAGIC ||
-       head[1] != sizeof(args) || fread(&args, sizeof(args), 1, f) != 1 ||
+       (head[1] != sizeof(args) &&
+        head[1] != sizeof(args) - (G9P_MAX_TARGETS - G9P_MAX_HW_TARGETS) * sizeof(args.targets[0])) ||
+       fread(&args, head[1], 1, f) != 1 ||
        fread(&size, sizeof(size), 1, f) != 1) {
       fprintf(stderr, "%s: not a capture of this build\n", path);
       if (f)

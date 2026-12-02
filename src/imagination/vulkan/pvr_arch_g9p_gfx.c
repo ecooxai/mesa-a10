@@ -345,7 +345,7 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
     * each target's output-half offset from its block in the common store, then one PBE
     * emit per target, a branch to the next 64-byte boundary and the end
     */
-   for (unsigned n = 2; n <= G9P_MAX_TARGETS; n++) {
+   for (unsigned n = 2; n <= G9P_MAX_HW_TARGETS; n++) {
       for (unsigned raw_ms = 0; raw_ms < 2 * BITFIELD_BIT(n); raw_ms++) {
          const unsigned raw = raw_ms & BITFIELD_MASK(n);
          const bool ms = raw_ms >> n;
@@ -512,7 +512,7 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
    }
    pvr_bo_suballoc_free(p->clear_usc);
    pvr_bo_suballoc_free(p->clear_vs_usc);
-   for (unsigned n = 2; n <= G9P_MAX_TARGETS; n++) {
+   for (unsigned n = 2; n <= G9P_MAX_HW_TARGETS; n++) {
       for (unsigned raw = 0; raw < BITFIELD_BIT(n); raw++)
       {
          pvr_bo_suballoc_free(p->eot_mrt_usc[n][raw]);
@@ -1343,7 +1343,10 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          targets[t].write_mask = vk_state->cb->attachments[t].write_mask;
       }
       /* no attachment: as for BGRA8, the first target's programs stay valid */
-      if (!targets[0].present && !targets[1].present && !targets[2].present && !targets[3].present)
+      bool any_target = false;
+      for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
+         any_target |= targets[t].present;
+      if (!any_target)
          targets[0] = (struct g9p_target){ true, G9P_OUTPUT_HALF2, false, false };
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
                              blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets, &fs, false,
@@ -1477,6 +1480,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    state->straight_samples = fs.straight_samples;
    state->writes_coverage = fs.writes_coverage;
    state->uses_fbfetch = fs.uses_fbfetch;
+   state->fs_output_words = fs.output_words;
    /*
     * Whole blocks of 4: 17 and 18 registers drew wrong values with the field
     * in VDM_STATE5 covering them, 20 did not (dEQP vertex shaders).
@@ -2820,6 +2824,7 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
          t[2] = MAX2(t[2], dp.region[2]);
          t[3] = MAX2(t[3], dp.region[3]);
       }
+      job->g9p_draws.max_fs_words = MAX2(job->g9p_draws.max_fs_words, state->fs_output_words);
       job->g9p_draws.num_draws++;
    }
 
@@ -3919,14 +3924,14 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_g9p_gfx_programs *p = &device->g9p.gfx;
-   uint32_t data[8 * G9P_MAX_TARGETS + 2] = { 0 };
+   uint32_t data[8 * G9P_MAX_HW_TARGETS + 2] = { 0 };
    struct g9p_code *c = calloc(1, sizeof(*c));
    struct pvr_suballoc_bo *bo;
    struct pvr_pds_upload kick;
    /* the targets' count in the key too: RGBA8's output kind is 0 */
    uint64_t key = (uint64_t)G9P_CACHED_BACKGROUND << 60 | (uint64_t)n << 16;
    unsigned tmp = 8, words = 0, loads = 0;
-   unsigned at[G9P_MAX_TARGETS];
+   unsigned at[G9P_MAX_HW_TARGETS];
    VkResult result;
 
    if (!c)
@@ -4038,7 +4043,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    float clear[4] = { 0, 0, 0, 0 };
    struct pvr_suballoc_bo *bo;
    struct pvr_pds_upload up;
-   uint32_t image[8 * G9P_MAX_TARGETS];
+   uint32_t image[8 * G9P_MAX_HW_TARGETS];
    VkResult result;
 
    result = g9p_ds_check(cmd_buffer, hw_render);
@@ -4050,8 +4055,8 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
     * background; the CPU clears them before the job. Everything below sees the others.
     */
    struct pvr_renderpass_hwsetup_render live_render = *hw_render;
-   struct pvr_renderpass_hwsetup_eot_surface live_eot[G9P_MAX_TARGETS];
-   struct pvr_renderpass_colorinit live_init[G9P_MAX_TARGETS];
+   struct pvr_renderpass_hwsetup_eot_surface live_eot[G9P_MAX_HW_TARGETS];
+   struct pvr_renderpass_colorinit live_init[G9P_MAX_HW_TARGETS];
    const unsigned overflow = g9p_hw_overflow(info, hw_render);
 
    if (overflow) {
@@ -4070,7 +4075,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          u_foreach_bit (t, overflow)
             past |= hw_render->eot_surfaces[t].attachment_idx == init->index;
          if (!past) {
-            if (live_render.color_init_count < G9P_MAX_TARGETS)
+            if (live_render.color_init_count < G9P_MAX_HW_TARGETS)
                live_init[live_render.color_init_count++] = *init;
          } else if (init->op == VK_ATTACHMENT_LOAD_OP_CLEAR && init->index < info->clear_value_count) {
             g9p_fill_target(cmd_buffer, info->attachments[init->index],
@@ -4080,7 +4085,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       hw_render = &live_render;
    }
 
-   const unsigned eot_targets = MIN2(g9p_eot_count(hw_render), G9P_MAX_TARGETS);
+   const unsigned eot_targets = MIN2(g9p_eot_count(hw_render), G9P_MAX_HW_TARGETS);
 
    memset(&job->g9p, 0, sizeof(job->g9p));
    job->g9p.enabled = true;
@@ -4181,7 +4186,13 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    /* twice DIV_ROUND_UP(dwords, 16) at bit 9 (Apple's 0x402, 0x402, 0x802) */
    job->g9p.eot_info = eot_targets > 2 ? 0x802 : 0x402;
    {
-      const unsigned words = g9p_render_words(info, hw_render, g9p_eot_count(hw_render));
+      /*
+       * Pipelines compiled for subpasses with unstored (DONT_CARE) MRT targets
+       * still emit their full non-overflow pixel word count, so size the
+       * partition to cover both the EOT targets and the job's fragment shaders.
+       */
+      const unsigned words = MAX2(g9p_render_words(info, hw_render, g9p_eot_count(hw_render)),
+                                  job->g9p_draws.max_fs_words);
 
       job->g9p.pixel_width = words > 4 ? 8 : words > 2 ? 4 : 2;
    }

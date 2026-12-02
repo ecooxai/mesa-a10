@@ -728,7 +728,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetSamplers = 3U * 16U,
       .maxDescriptorSetUniformBuffers = 3U * 12U,
       .maxDescriptorSetUniformBuffersDynamic = 8U,
-      .maxDescriptorSetStorageBuffers = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 16U : 3U * 4U,
+      .maxDescriptorSetStorageBuffers = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 16U : 3U * 4U,
       .maxDescriptorSetStorageBuffersDynamic = 4U,
       .maxDescriptorSetSampledImages = 3U * 16U,
       .maxDescriptorSetStorageImages = 3U * 4U,
@@ -765,9 +765,9 @@ static bool pvr_physical_device_get_properties(
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = PVR_HAS_FEATURE(dev_info, apple_g9p) ? 120U :
          PVR_HAS_FEATURE(dev_info, apple_g5p) ? 112U : 64U, /* G5P: 4 * PCO_G5P_MAX_FS_VARYINGS */
-      .maxFragmentOutputAttachments = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U, /* G5P: 5..8 compact UNORM8 targets */
+      .maxFragmentOutputAttachments = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 8U : 4U, /* G5P: compact UNORM8; G9P: overflow >4 */
       .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
-      .maxFragmentCombinedOutputResources = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U,
+      .maxFragmentCombinedOutputResources = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 8U : 4U,
 
       /* Compute Shader Limits */
       .maxComputeSharedMemorySize = 16U * 1024U,
@@ -780,10 +780,10 @@ static bool pvr_physical_device_get_properties(
        * tasks per USC). Barriers above 32 lanes are Apple's software barrier (g5p_barrier.h); a pipeline whose
        * temporaries cannot keep every task of a barriered workgroup resident is refused at creation
        * (pvr_arch_g5p_compute.c). */
-      .maxComputeWorkGroupInvocations = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+      .maxComputeWorkGroupInvocations = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 256U : 128U,
       .maxComputeWorkGroupSize = {
-        [0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
-        [1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+        [0] = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 256U : 128U,
+        [1] = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 256U : 128U,
         [2] = 64U,
       },
 
@@ -831,15 +831,15 @@ static bool pvr_physical_device_get_properties(
       .framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .maxColorAttachments = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U, /* G5P: 5..8 compact UNORM8 targets (pvr_g5p_mrt.h) */
+      .maxColorAttachments = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 8U : 4U, /* G5P: compact UNORM8; G9P: overflow >4 */
       .sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 0.0f,
+      .timestampComputeAndGraphics = PVR_HAS_FEATURE(dev_info, apple_g9p),
+      .timestampPeriod = PVR_HAS_FEATURE(dev_info, apple_g9p) ? 1.0f : 0.0f,
 
       .maxClipDistances = PVR_MAX_USER_PLANES,
       .maxCullDistances = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 0U : PVR_MAX_USER_PLANES, /* no shaderCullDistance */
@@ -1005,7 +1005,7 @@ static bool pvr_physical_device_get_properties(
       .minSubgroupSize = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 1U : ROGUE_MAX_INSTANCES_PER_TASK,
       .maxSubgroupSize = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 1U : ROGUE_MAX_INSTANCES_PER_TASK,
       .maxComputeWorkgroupSubgroups = PVR_HAS_FEATURE(dev_info, apple_g5p) ?
-                                       256U : 128U / ROGUE_MAX_INSTANCES_PER_TASK,
+                                       256U : (PVR_HAS_FEATURE(dev_info, apple_g9p) ? 256U : 128U) / ROGUE_MAX_INSTANCES_PER_TASK,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */
@@ -1522,6 +1522,7 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
@@ -1529,6 +1530,8 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
 
    vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = pvr_queue_family_properties;
+      if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p))
+         p->queueFamilyProperties.timestampValidBits = 64;
 
       vk_foreach_struct (sType, ext, p->pNext) {
          switch (sType) {

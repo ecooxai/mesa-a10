@@ -2598,6 +2598,16 @@ emit_output(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return false;
    }
 
+   if (ctx->stage == MESA_SHADER_VERTEX && ctx->flush_outputs &&
+       intr->instr.block->cf_node.parent->type != nir_cf_node_function) {
+      r = src_reg(ctx, v);
+      if (r < 0)
+         return false;
+      g9p_vs_output(ctx->c, r, slot);
+      release(ctx, &intr->instr);
+      return true;
+   }
+
    r = src_reg(ctx, v);
    if (r < 0)
       return false;
@@ -2660,14 +2670,12 @@ emit_fb_fetch(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       fprintf(stderr, "g9p: only colour attachments can be read\n");
       return false;
    }
-   /* The tile read starts at the pixel's first word: up to this target's */
-   for (unsigned t = 0; t < G9P_MAX_TARGETS; t++) {
+   for (unsigned t = 0; t <= target; t++) {
       const unsigned w = ctx->out->targets[t].present ? g9p_output_words(ctx->out->targets[t].output) : 0;
 
       if (t < target)
          before += w;
-      if (t <= target)
-         total += w;
+      total += w;
    }
    /* g9p_tile_read() reads an even number above four */
    if (total > 4)
@@ -2685,6 +2693,7 @@ emit_fb_fetch(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return false;
    }
    ctx->max_reg = MAX2(ctx->max_reg, pair + total - 1);
+   ctx->out->output_words = MAX2(ctx->out->output_words, total);
    g9p_tile_read(ctx->c, pair, total);
    g9p_wait(ctx->c);
    word += before;
@@ -2978,6 +2987,52 @@ emit_txs(struct g9p_ctx *ctx, nir_tex_instr *tex)
       if (!ctx->last_use[key(&tex->def, c)])
          ctx->busy &= ~BITFIELD64_BIT(ctx->reg[key(&tex->def, c)]);
    }
+   return true;
+}
+
+/*
+ * Mip level count of a texture view (query_levels), from its texture state in
+ * the common store: twiddled views store base_mip_level in bits 25-28 of d1
+ * and last_mip_level (= base + count - 1) in bits 0-3 of d2; linear views have
+ * both fields zero (1 level), so (last - base) + 1 holds for both.
+ */
+static bool
+emit_query_levels(struct g9p_ctx *ctx, nir_tex_instr *tex)
+{
+   const int slot = texture_slot(ctx, tex);
+   const unsigned u = tex_state_dword(ctx, MAX2(slot, 0));
+   int dst, d1, d2, t, zero;
+
+   if (slot < 0) {
+      fprintf(stderr, "g9p: query_levels of bound textures only\n");
+      return false;
+   }
+   release(ctx, &tex->instr);
+   dst = alloc_reg(ctx);
+   zero = const_reg(ctx, 0);
+   d1 = alloc_temp(ctx);
+   d2 = alloc_temp(ctx);
+   t = alloc_temp(ctx);
+   if (dst < 0 || zero < 0 || d1 < 0 || d2 < 0 || t < 0)
+      return false;
+   g9p_mov_uniform(ctx->c, d1, u + 1, zero);
+   g9p_mov_uniform(ctx->c, d2, u + 2, zero);
+   /* base = (d1 >> 25) & 15 */
+   g9p_mov_imm(ctx->c, t, 25);
+   g9p_shift(ctx->c, d1, d1, t, true);
+   g9p_mov_imm(ctx->c, t, 15);
+   g9p_alu2(ctx->c, G9P_AND, d1, d1, t, false);
+   /* last = d2 & 15 */
+   g9p_alu2(ctx->c, G9P_AND, d2, d2, t, false);
+   /* levels = (last - base) + 1 */
+   g9p_alu2(ctx->c, G9P_ISUB, dst, d2, d1, false);
+   g9p_mov_imm(ctx->c, t, 1);
+   g9p_alu2(ctx->c, G9P_IADD, dst, dst, t, false);
+   ctx->busy &= ~ctx->temps;
+   ctx->temps = 0;
+   ctx->reg[key(&tex->def, 0)] = dst;
+   if (!ctx->last_use[key(&tex->def, 0)])
+      ctx->busy &= ~BITFIELD64_BIT(dst);
    return true;
 }
 
@@ -3383,6 +3438,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
    int first, second, dst;
 
    if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9) {
+      if (tex->op == nir_texop_query_levels)
+         return emit_query_levels(ctx, tex);
       if (getenv("G9P_NO_COMPUTE_TEXTURES") ||
           tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
           tex->is_shadow || (tex->op != nir_texop_txs && tex->op != nir_texop_txl))
@@ -3393,6 +3450,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
    }
    if (tex->op == nir_texop_txs)
       return emit_txs(ctx, tex);
+   if (tex->op == nir_texop_query_levels)
+      return emit_query_levels(ctx, tex);
    if (ctx->stage == MESA_SHADER_VERTEX)
       return emit_tex_explicit_regs(ctx, tex);
    if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
@@ -4668,6 +4727,7 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
          if (ctx->out->native_blend)
             g9p_blend(ctx->c, ctx->out->native_blend_kind, ctx->out->native_keep_alpha);
       }
+      ctx->out->output_words = MAX2(ctx->out->output_words, colour ? words : 0);
       g9p_end_fragment(ctx->c, colour ? words : 0);
       break;
    }
@@ -5260,6 +5320,241 @@ hoist_outputs_across_cf(nir_shader *nir)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+static bool
+hoist_vertex_outputs(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_index_instrs(impl);
+      nir_foreach_block (block, impl) {
+         if (block->cf_node.parent->type != nir_cf_node_function)
+            continue;
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (intr->intrinsic != nir_intrinsic_store_output)
+               continue;
+            /* after the latest of its sources' definitions in this block */
+            nir_instr *after = NULL;
+            bool ok = true;
+
+            for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
+               nir_instr *def = nir_def_instr(intr->src[i].ssa);
+
+               if (def->block == block && (!after || after->index < def->index))
+                  after = def;
+            }
+            if (!after)
+               continue;
+            /* phis stay first in their block */
+            while (nir_instr_next(after) && nir_instr_next(after)->type == nir_instr_type_phi)
+               after = nir_instr_next(after);
+            if (nir_instr_next(after) == instr)
+               continue;
+            /* not past another store of the same output component */
+            for (nir_instr *it = nir_instr_next(after); it && it != instr; it = nir_instr_next(it)) {
+               if (it->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(it)->intrinsic == nir_intrinsic_store_output &&
+                   nir_intrinsic_base(nir_instr_as_intrinsic(it)) == nir_intrinsic_base(intr) &&
+                   nir_intrinsic_component(nir_instr_as_intrinsic(it)) == nir_intrinsic_component(intr))
+                  ok = false;
+            }
+            if (!ok)
+               continue;
+            nir_instr_remove(instr);
+            nir_instr_insert_after(after, instr);
+            progress = true;
+         }
+      }
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+/*
+ * Vertex shaders: an output store in a later top-level block than the values it stores
+ * (nir_lower_io_to_temporaries puts every store at the end, after ANGLE's depth and flip
+ * ifs) moved up to the end of the latest top-level block that defines one of them, for
+ * hoist_vertex_outputs() to place right after its value. Otherwise every output computed
+ * before such an if stayed live across it (the aquarium's fish shader: 20 output
+ * components live at the end of its main block). Not past a store of the same output
+ * component, a load of an output or a return.
+ */
+static bool
+hoist_outputs_across_cf(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+
+   if (!impl)
+      return false;
+   nir_index_blocks(impl);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      nir_block *block = nir_cf_node_as_block(node);
+
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_block *target = NULL;
+         bool ok = true;
+
+         for (unsigned i = 0; ok && i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
+            nir_block *b = nir_def_instr(intr->src[i].ssa)->block;
+
+            /* a top-level block's values dominate all the code after it */
+            ok = b->cf_node.parent->type == nir_cf_node_function;
+            if (ok && (!target || b->index > target->index))
+               target = b;
+         }
+         if (!ok || !target || target == block)
+            continue;
+         /* what lies between: the blocks after the target, then this block up to the store */
+         nir_foreach_block(b, impl) {
+            if (!ok || b->index <= target->index || b->index > block->index)
+               continue;
+            nir_foreach_instr(it, b) {
+               if (it == instr)
+                  break;
+               if (it->type == nir_instr_type_jump &&
+                   nir_instr_as_jump(it)->type != nir_jump_break &&
+                   nir_instr_as_jump(it)->type != nir_jump_continue)
+                  ok = false;
+               if (it->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *other = nir_instr_as_intrinsic(it);
+
+               if (other->intrinsic == nir_intrinsic_load_output ||
+                   other->intrinsic == nir_intrinsic_load_per_vertex_output ||
+                   (other->intrinsic == nir_intrinsic_store_output &&
+                    nir_intrinsic_base(other) == nir_intrinsic_base(intr) &&
+                    nir_intrinsic_component(other) == nir_intrinsic_component(intr)))
+                  ok = false;
+            }
+         }
+         if (!ok)
+            continue;
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block_before_jump(target), instr);
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/*
+ * Vertex shaders under register pressure: a scalar store_output of a phi at an
+ * if/else merge keeps that phi alive as a decl_reg across the whole shader
+ * until the final block. Pushing the store_output into the phi's incoming
+ * blocks lets each branch emit g9p_vs_output() directly and kills the decl_reg.
+ * VARYING_SLOT_POS component 0 stays top-level so g9p_end_vertex() always has
+ * an output to end the shader with.
+ */
+static bool
+push_output_phi_stores(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool total_progress = false;
+
+   if (!impl)
+      return false;
+
+   /* Bail if any output is read back, and count stores per (location, comp). */
+   unsigned slot_stores[NUM_TOTAL_VARYING_SLOTS][4] = { 0 };
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_output ||
+             intr->intrinsic == nir_intrinsic_load_per_vertex_output)
+            return false;
+         if (intr->intrinsic == nir_intrinsic_store_output) {
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            const unsigned comp = nir_intrinsic_component(intr);
+            if (sem.location < NUM_TOTAL_VARYING_SLOTS && comp < 4)
+               slot_stores[sem.location][comp]++;
+         }
+      }
+   }
+
+   bool eligible[NUM_TOTAL_VARYING_SLOTS][4] = { 0 };
+   for (unsigned loc = 0; loc < NUM_TOTAL_VARYING_SLOTS; loc++) {
+      for (unsigned c = 0; c < 4; c++) {
+         if (slot_stores[loc][c] != 1)
+            continue;
+         if (loc == VARYING_SLOT_POS && c == 0)
+            continue;
+         if (loc == VARYING_SLOT_PSIZ)
+            continue;
+         if (loc == VARYING_SLOT_POS ||
+             (loc >= VARYING_SLOT_VAR0 && loc < VARYING_SLOT_VAR0 + G9P_MAX_VARYINGS))
+            eligible[loc][c] = true;
+      }
+   }
+
+   bool progress;
+   do {
+      progress = false;
+      nir_foreach_block_reverse(block, impl) {
+         nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+         if (!prev || prev->type != nir_cf_node_if)
+            continue;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_output)
+               continue;
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            const unsigned comp = nir_intrinsic_component(intr);
+            if (sem.location >= NUM_TOTAL_VARYING_SLOTS || comp >= 4 ||
+                !eligible[sem.location][comp])
+               continue;
+            nir_src *offset = nir_get_io_offset_src(intr);
+            if (nir_src_num_components(intr->src[0]) != 1 ||
+                nir_src_bit_size(intr->src[0]) != 32 ||
+                !nir_src_is_const(*offset) || nir_src_as_uint(*offset))
+               continue;
+            nir_instr *def_instr = nir_def_instr(intr->src[0].ssa);
+            if (def_instr->type != nir_instr_type_phi || def_instr->block != block)
+               continue;
+            /* Ensure no jump before this store in block */
+            bool has_jump = false;
+            nir_foreach_instr(it, block) {
+               if (it == instr)
+                  break;
+               if (it->type == nir_instr_type_jump) {
+                  has_jump = true;
+                  break;
+               }
+            }
+            if (has_jump)
+               continue;
+            nir_phi_instr *phi = nir_instr_as_phi(def_instr);
+            nir_foreach_phi_src(psrc, phi) {
+               nir_intrinsic_instr *copy =
+                  nir_instr_as_intrinsic(nir_instr_clone(nir, instr));
+               nir_instr_insert(nir_after_block_before_jump(psrc->pred), &copy->instr);
+               nir_src_rewrite(&copy->src[0], psrc->src.ssa);
+            }
+            nir_instr_remove(instr);
+            if (nir_def_is_unused(&phi->def))
+               nir_instr_remove(&phi->instr);
+            progress = true;
+            total_progress = true;
+         }
+      }
+   } while (progress);
+
+   return nir_progress(total_progress, impl, nir_metadata_control_flow);
+}
+
 /* A vertex shader value that holds no register: a constant, or a common-store dword (emit_mem()) */
 static bool
 g9p_free_value(nir_def *def)
@@ -5832,7 +6127,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    apple_budget &= stage == MESA_SHADER_COMPUTE;
    const bool xfb = nir->xfb_info && nir->xfb_info->buffers_written;
    struct g9p_ctx ctx = { .pressure = pressure && stage == MESA_SHADER_COMPUTE,
-                          .fragment_pressure_retry = pressure && stage == MESA_SHADER_FRAGMENT,
+                          .fragment_pressure_retry = pressure && stage != MESA_SHADER_COMPUTE,
                           .point_size = point_size, .repeat_loads = repeat_loads,
                           .flush_outputs = repeat_loads ||
                                            (!xfb && !getenv("G9P_LATE_OUTPUTS")) };
@@ -5878,7 +6173,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    optimize(nir);
    NIR_PASS(_, nir, nir_lower_io_to_scalar,
             nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_push_const |
-               nir_var_shader_in | nir_var_shader_out,
+               nir_var_mem_shared | nir_var_shader_in | nir_var_shader_out,
             NULL, NULL);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
    optimize(nir);
@@ -5904,6 +6199,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, rematerialize_loads, repeat_loads);
    NIR_PASS(_, nir, nir_opt_dce);
+   /* Under register pressure, sink across control flow (if/else) into the
+    * lowest common dominator of uses so values do not stay live across large
+    * conditional blocks. */
+   if (pressure && !g9p_no_schedule)
+      NIR_PASS(_, nir, nir_opt_sink, nir_move_const_undef | nir_move_copies |
+               nir_move_comparisons | nir_move_alu | nir_move_load_ubo |
+               nir_move_load_ssbo);
    /* values computed early for late uses: compute them right before */
    if (!g9p_no_schedule)
       NIR_PASS(_, nir, nir_opt_move, nir_move_alu | nir_move_const_undef |
@@ -6875,14 +7177,25 @@ g9p_compile_vertex_attempts(nir_shader *nir, const struct g9p_vertex_attrib *att
    for (unsigned homes = 0; homes < 3; homes++) {
       g9p_no_homes = !homes;
       g9p_max_homes = homes == 1 ? 32 : 92;
-      for (unsigned i = 0; i < 3; i++) {
-         nir_shader *n = nir_shader_clone(mem_ctx, attempt[i]);
+      /*
+       * On A10, vertex shaders above 64 registers force 4 * allocated > 256
+       * register-instances (since VDM MAX_INSTANCES < 4 hangs), which stalls
+       * and hangs the geometry pipeline. Before spilling into r64..r123
+       * (homes == 2), retry within r0..r63 (homes == 1) using CFG liveness,
+       * dead decl_reg expiration, and home recoloring (pressure = true).
+       */
+      const unsigned max_pass = homes >= 1 ? 2 : 1;
+      for (unsigned pass = 0; pass < max_pass; pass++) {
+         const bool pressure = pass > 0;
+         for (unsigned i = 0; i < 3; i++) {
+            nir_shader *n = nir_shader_clone(mem_ctx, attempt[i]);
 
-         g9p_no_schedule = i == 2;
-         if (compile_back(n, out, MESA_SHADER_VERTEX, attribs, 0, i > 0, point_size, mem_ctx, false, false)) {
-            g9p_no_schedule = g9p_no_homes = false;
-            g9p_max_homes = 92;
-            return true;
+            g9p_no_schedule = i == 2;
+            if (compile_back(n, out, MESA_SHADER_VERTEX, attribs, 0, i > 0, point_size, mem_ctx, pressure, false)) {
+               g9p_no_schedule = g9p_no_homes = false;
+               g9p_max_homes = 92;
+               return true;
+            }
          }
       }
    }
