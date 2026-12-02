@@ -407,10 +407,11 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       }
       bind_data[2 * k] = src;
       bind_data[2 * k + 1] = src >> 32;
+      const bool last = k + 1 == transfers;
       bind_data[ctrl0 + k] =
-         (k == n ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
+         (last ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
       bind_code[nc++] = g9p_pds_dout(G9P_DOUTD, k, G9P_PDS_DATA, ctrl0 + k,
-                                     k == transfers - 1 ? G9P_PDS_END : 0);
+                                     last ? G9P_PDS_END : 0);
    }
    bind_code[nc++] = g9p_pds_halt();
    /*
@@ -477,7 +478,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       struct g9p_cdm_record bind_rec =
          g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
                           bind.code_offset);
-      if (state->num_textures)
+      if (common_dwords > 16)
          bind_rec.w[6] = G9P_CDM_ONE_THREAD | DIV_ROUND_UP(common_dwords, 16);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
          G9P_CDM_KERNEL_REGS(state->bank1_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |

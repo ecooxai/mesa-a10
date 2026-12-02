@@ -150,7 +150,10 @@ extern bool g5p_usc_g4p;
 static inline void
 g9p_prologue(struct g9p_code *c, unsigned count_half, bool common)
 {
-   G9P_EMIT(c, 0x1181, ((g5p_usc_g4p && common) ? 0x0181 : 0x8181) | 2 * count_half, 0x4100, 0xacb7);
+   const unsigned low = count_half & 63;
+   const unsigned group = count_half >> 6;
+   G9P_EMIT(c, 0x1181, ((g5p_usc_g4p && common) ? 0x0181 : 0x8181) | 2 * low,
+            0x4100 | group << 1, 0xacb7);
 }
 
 /*
@@ -451,9 +454,10 @@ g9p_addr(struct g9p_code *c, unsigned dst, unsigned base_dword, unsigned idx,
                G9P_IADD);
       return;
    }
-   G9P_EMIT(c, g9p_w0(c, 0x1189), g9p_dst(c, dst),
+   /* fragment shaders: W0 bit 13 is U(256) up and the 3-bit extension wraps, as in g9p_mov_uniform() */
+   G9P_EMIT(c, g9p_w0(c, 0x1189) | (c->fragment ? (base_dword >> 8) << 13 : 0), g9p_dst(c, dst),
             (kill ? 0x8000 : 0) | (1 | idx << 2) << 8 | 0x81 | 4 * (base_dword & 31),
-            0x4100 | (base_dword >> 5) << 1, 0x01a1, 0x0600 | shift << 13);
+            0x4100 | ((base_dword >> 5) & 7) << 1, 0x01a1, 0x0600 | shift << 13);
 }
 
 /*
