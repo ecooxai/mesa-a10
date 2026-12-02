@@ -63,6 +63,11 @@
 #define G9P_FS_BUF_DWORDS 512
 #define G9P_MAX_FS_RUNS 64
 /*
+ * A DOUTD program's DMAs: its data (two address dwords and a control dword each) holds at
+ * most 128 dwords. 42 DMAs draw right, 43 hang the fragment job.
+ */
+#define G9P_PDS_MAX_DMAS 42
+/*
  * A PDS task has 128 constant dwords. Each DMA uses a source address (two
  * dwords) and a control word. A larger PDS data allocation does not enlarge
  * the constant register bank: operands >= 128 address PDS temporaries.

@@ -42,6 +42,7 @@
 #include "util/hash_table.h"
 #include "util/format/u_format.h"
 #include "g9p_compile.h"
+#include "g9p_home_recolor.h"
 #include "g9p_isa.h"
 #include "util/u_debug.h"
 #include "util/log.h"
@@ -268,8 +269,6 @@ struct g9p_vs_store {
 struct g9p_ctx {
    /* A9 compute: at most this many value registers in bank 1 (0: no cap; g9p_a9_bank1_limit()) */
    unsigned value_cap;
-   /* a sample iterated straight to the sampler has been emitted */
-   bool straight_done;
    /*
     * Fragment samples (each one's first word): W3 bit 8
     * of a sample lets helper pixels go after it, Apple's on the program's last sample only
@@ -357,6 +356,7 @@ struct g9p_ctx {
    BITSET_DECLARE(fs_used[G9P_MAX_BUFFERS], G9P_FS_BUF_DWORDS);
    uint16_t *fs_map;
    bool flush_outputs;  /* vertex outputs written as they come */
+   bool fragment_pressure_retry;
    bool repeat_loads;   /* an attempt after running out of registers */
    bool point_size;     /* a point pipeline's vertex shader: the size is the last output */
    int psize_reg;
@@ -3423,14 +3423,14 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
        * coordinates in a second one, and its level is wrong where a quad leaves the
        * primitive (dEQP samplers.multi_tex_2d). Later ones iterate into r0-r1.
        */
-      if (ctx->straight_done) {
+      if (ctx->num_frag_samples) {
          g9p_iterate(ctx->c, 0, first, 2, true);
          g9p_wait(ctx->c);
          g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
       } else {
          g9p_sample_varying(ctx->c, dst, first, 2, tex_state_dword(ctx, slot),
                             tex_sampler_dword(ctx, slot));
-         ctx->straight_done = true;
+         ctx->out->straight_samples = true;
       }
       /* the sample is its last five words */
       extras_patch(ctx, ctx->c->n - 5, &extras);
@@ -3562,7 +3562,10 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
                0x1102, 0x8000 | data << 1);
       g9p_wait(ctx->c);
       release(ctx, &intr->instr);
-      {
+      /* The packet always executes. Only an SSA consumer needs the old
+       * value after its mandatory wait and instruction temporaries.
+       */
+      if (ctx->last_use[key(&intr->def, 0)]) {
          const int r = alloc_reg(ctx);
 
          if (r < 0)
@@ -4212,9 +4215,9 @@ emit_if(struct g9p_ctx *ctx, nir_if *nif)
 
 /* A stretched range may end without an instruction reading its key. */
 static void
-expire_keys(struct g9p_ctx *ctx, unsigned end, bool decls_only)
+expire_keys(struct g9p_ctx *ctx, unsigned end, bool decls_only, unsigned outer)
 {
-   if (!ctx->pressure)
+   if (!ctx->pressure && !ctx->fragment_pressure_retry)
       return;
    for (unsigned i = ctx->dies_at[end]; i < ctx->dies_at[end + 1]; i++) {
       const unsigned k = ctx->dies_keys[i];
@@ -4222,6 +4225,11 @@ expire_keys(struct g9p_ctx *ctx, unsigned end, bool decls_only)
       if (r < 0 || ctx->released[k] ||
           (decls_only && (!ctx->is_decl[k] || r >= 32)))
          continue;
+      if (outer != UINT_MAX) {
+         const unsigned birth = ctx->is_decl[k] ? ctx->reg_first[k / 4] : ctx->def_ip[k / 4];
+         if (birth < outer)
+            continue;
+      }
       ctx->released[k] = 1;
       if (ctx->is_decl[k]) {
          ctx->pinned &= ~BITFIELD64_BIT(r);
@@ -4289,8 +4297,14 @@ emit_loop(struct g9p_ctx *ctx, nir_loop *loop)
                      2 * (int)(ctx->c->n - ctx->exit_jumps[j]));
    ctx->num_exit_jumps = first_exit;
    g9p_pop_levels(ctx->c, ctx->st, 2);
-   if (ctx->pressure)
-      expire_keys(ctx, ctx->loops[lidx].end, false);
+   if (ctx->pressure || ctx->fragment_pressure_retry) {
+      unsigned outer = UINT_MAX;
+      for (unsigned l = 0; l < ctx->num_loops; l++)
+         if (l != lidx && ctx->loops[l].end == ctx->loops[lidx].end &&
+             ctx->loops[l].start < ctx->loops[lidx].start)
+            outer = MIN2(outer, ctx->loops[l].start);
+      expire_keys(ctx, ctx->loops[lidx].end, false, outer);
+   }
    else if (!getenv("G9P_LOOP_LEAK"))
       release_loop_end(ctx, lidx);
    return true;
@@ -4352,7 +4366,7 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
                nir_print_instr(instr, stderr);
                fputc('\n', stderr);
             }
-            expire_keys(ctx, ctx->ip, true);
+            expire_keys(ctx, ctx->ip, true, UINT_MAX);
             if (getenv("G9P_BUSYTRACE")) {
                fprintf(stderr, "BT %u %u %#" PRIx64 " ", ctx->ip, util_bitcount64(ctx->busy & 0xffffffff),
                        ctx->busy & 0xffffffff);
@@ -4689,6 +4703,31 @@ static uint8_t
 phis_scalar(const nir_instr *instr, const void *data)
 {
    return 1;
+}
+
+/* The A10 USC shifts saturate for an out-of-range count. NIR's 32-bit
+ * shifts use the low five bits. Do this after algebraic optimization,
+ * which is allowed to remove an explicit count mask for NIR shifts.
+ */
+static bool
+mask_compute_shift_count(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_ishl && alu->op != nir_op_ushr && alu->op != nir_op_ishr) ||
+       alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar count = nir_scalar_chase_movs(nir_get_scalar(alu->src[1].src.ssa,
+                                                           alu->src[1].swizzle[0]));
+   if (nir_scalar_is_const(count) && nir_scalar_as_uint(count) < 32)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *masked = nir_scalar_is_const(count) ?
+      nir_imm_int(b, nir_scalar_as_uint(count) & 31) :
+      nir_iand_imm(b, nir_ssa_for_alu_src(b, alu, 1), 31);
+   nir_src_rewrite(&alu->src[1].src, masked);
+   alu->src[1].swizzle[0] = 0;
+   return true;
 }
 
 /* No native find-MSB emitter yet: branchless binary search, including zero
@@ -5386,7 +5425,29 @@ sink_vertex_values(nir_shader *nir, bool move_inputs)
 }
 
 /* the homes an attempt may use: few first (r32-r63), all of them last */
-static thread_local unsigned g9p_max_homes = 92;
+static thread_local unsigned g9p_max_homes = G9P_GRAPHICS_HOMES;
+
+static int
+recolor_graphics_homes(struct g9p_ctx *ctx, struct g9p_home_range *homed,
+                       unsigned count, struct g9p_home_range candidate,
+                       unsigned limit)
+{
+   struct g9p_home_range *plan = ralloc_array(ctx->c, struct g9p_home_range, count + 1);
+   if (!plan)
+      return -1;
+   memcpy(plan, homed, count * sizeof(*plan));
+   plan[count] = candidate;
+   unsigned used = g9p_recolor_graphics_homes(plan, count + 1, limit);
+   if (used) {
+      for (unsigned i = 0; i <= count; i++)
+         ctx->home[plan[i].key] = plan[i].home;
+      for (unsigned i = 0; i < count; i++)
+         homed[i].home = ctx->home[homed[i].key];
+      ctx->num_homes = used;
+   }
+   ralloc_free(plan);
+   return used ? ctx->home[candidate.key] : -1;
+}
 
 /*
  * Loads that are cheap to repeat (uniform buffers, push constants,
@@ -5768,9 +5829,10 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
 {
    /* G9P_LATE_OUTPUTS: outputs held to the end unless out of registers, as before */
    /* not with transform feedback: its capture reads the outputs at the end */
-   apple_budget &= stage == MESA_SHADER_COMPUTE && out->a9;
+   apple_budget &= stage == MESA_SHADER_COMPUTE;
    const bool xfb = nir->xfb_info && nir->xfb_info->buffers_written;
-   struct g9p_ctx ctx = { .pressure = pressure && stage == MESA_SHADER_COMPUTE && out->a9,
+   struct g9p_ctx ctx = { .pressure = pressure && stage == MESA_SHADER_COMPUTE,
+                          .fragment_pressure_retry = pressure && stage == MESA_SHADER_FRAGMENT,
                           .point_size = point_size, .repeat_loads = repeat_loads,
                           .flush_outputs = repeat_loads ||
                                            (!xfb && !getenv("G9P_LATE_OUTPUTS")) };
@@ -5832,6 +5894,9 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                nir_metadata_control_flow, NULL);
       optimize(nir);
    }
+   if (stage == MESA_SHADER_COMPUTE && !out->a9)
+      NIR_PASS(_, nir, nir_shader_alu_pass, mask_compute_shift_count,
+               nir_metadata_control_flow, NULL);
    /* registers hold one component: vec4 phis of loops and ifs too */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, phis_scalar, NULL);
    NIR_PASS(_, nir, nir_lower_bool_to_int32);
@@ -5937,7 +6002,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    for (unsigned d = 0; d < ctx.num_decls; d++)
       ctx.is_decl[key(ctx.decls[d], 0)] = 1;
 
-   if (ctx.pressure) {
+   if (ctx.pressure || ctx.fragment_pressure_retry) {
       reg_liveness(&ctx, impl, mem_ctx);
       const unsigned nip = ctx.ip + 2;
       unsigned total = 0;
@@ -6056,13 +6121,10 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
     * Homes are shared: a value parks in the first one no other parked value is live in.
     * One home each ran out at 96 in Firefox's shaders.
     */
-   struct {
-      unsigned start, end;
-      int16_t home;
-   } *homed = NULL;
    unsigned num_homed = 0, homed_capacity = 1024;
-   homed = ralloc_array(mem_ctx, __typeof__(*homed), homed_capacity);
+   struct g9p_home_range *homed = ralloc_array(mem_ctx, struct g9p_home_range, homed_capacity);
    if (!homed) return g9p_fail(out, "allocation failure allocating parked live ranges");
+   unsigned recolors = 0;
    /* retries that ran out at the same instruction: parking more does not help there */
    unsigned stuck = 0, last_oom_ip = UINT_MAX;
 
@@ -6109,7 +6171,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          best = 0;
          victim = -1;
          victim_decl = false;
-         if (ctx.pressure) {
+         if (ctx.pressure || ctx.fragment_pressure_retry) {
             const int lim = ctx.oom_low ? 16 : 32;
             for (unsigned d = 0; d < ctx.num_decls; d++) {
                const unsigned k = key(ctx.decls[d], 0);
@@ -6200,6 +6262,19 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                if (free)
                   home = 32 + h;
             }
+            if (home < 0 && stage != MESA_SHADER_COMPUTE && !out->a9 &&
+                recolors < 4 && debug_get_bool_option("G9P_RECOLOR_GRAPHICS_HOMES", true)) {
+               home = recolor_graphics_homes(&ctx, homed, num_homed,
+                                             (struct g9p_home_range){ start, end, victim, -1 },
+                                             max_homes);
+               if (home >= 0) {
+                  recolors++;
+                  if (getenv("G9P_PIPELOG"))
+                     fprintf(stderr, "g9p: %s recolored %u parked ranges into %u/%u homes at instruction %u\n",
+                             _mesa_shader_stage_to_abbrev(stage), num_homed + 1,
+                             ctx.num_homes, max_homes, ctx.oom_ip);
+               }
+            }
             if (home < 0) {
                if (batch)
                   break;
@@ -6215,7 +6290,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                homed = ranges;
                homed_capacity = capacity;
             }
-            homed[num_homed++] = (__typeof__(*homed)){ start, end, (int16_t)home };
+            homed[num_homed++] = (struct g9p_home_range){ start, end, victim, (int16_t)home };
             ctx.home[victim] = home;
             ctx.num_homes = MAX2(ctx.num_homes, (unsigned)home - 31);
          }
@@ -6378,7 +6453,44 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
    memset(out, 0, sizeof(*out));
    lower_front(nir);
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
-   return compile_back(nir, out, MESA_SHADER_COMPUTE, NULL, 0, false, false, mem_ctx, false, false);
+
+   nir_shader *saved_nir = nir_shader_clone(mem_ctx, nir);
+   const struct g9p_shader saved = *out;
+
+   if (compile_back(nir, out, MESA_SHADER_COMPUTE, NULL, 0, false, false, mem_ctx, false, false))
+      return true;
+   if (!saved_nir)
+      return false;
+
+   /* Retry high-pressure A10 compute shaders using CFG liveness, targeted
+    * low-register parking, full retry budget, load rematerialization, and
+    * unscheduled emission order. */
+   static const struct {
+      bool repeat_loads;
+      bool pressure;
+      bool apple_budget;
+      bool no_schedule;
+   } retries[] = {
+      { false, true, false, false },
+      { false, true, true, false },
+      { true, true, true, false },
+      { true, true, true, true },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(retries); i++) {
+      nir_shader *n = (i + 1 < ARRAY_SIZE(retries)) ? nir_shader_clone(mem_ctx, saved_nir) : saved_nir;
+      if (!n)
+         return false;
+      *out = saved;
+      g9p_no_schedule = retries[i].no_schedule;
+      const bool ok = compile_back(n, out, MESA_SHADER_COMPUTE, NULL, 0,
+                                   retries[i].repeat_loads, false, mem_ctx,
+                                   retries[i].pressure, retries[i].apple_budget);
+      g9p_no_schedule = false;
+      if (ok)
+         return true;
+   }
+   return false;
 }
 #include "g9p_a9_compute.h"
 /*
@@ -7197,6 +7309,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    }
 
    nir_shader *copy2 = nir_shader_clone(mem_ctx, nir);
+   nir_shader *copy3 = nir_shader_clone(mem_ctx, nir);
 
    nir_shader *attempt[3] = { nir, copy, copy2 };
 
@@ -7220,6 +7333,13 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    }
    g9p_no_schedule = g9p_no_homes = false;
    g9p_max_homes = 92;
+   if (!nir->info.writes_memory) {
+      if (compile_back(copy3, out, MESA_SHADER_FRAGMENT, NULL, frag_coord_slot,
+                       false, false, mem_ctx, true, false) &&
+          out->num_regs <= 124)
+         return true;
+      out->code = NULL;
+   }
    return false;
 }
 

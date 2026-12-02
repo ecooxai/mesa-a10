@@ -1848,7 +1848,9 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
     * register bank for the shader's uniform runs (g9p_compile_fragment()).
     */
    uint32_t table[10 * G9P_MAX_TEXTURES] = { 0 };
-   const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM;
+   /* or when their three DMAs each would take the program past its data (G9P_PDS_MAX_DMAS) */
+   const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM ||
+                          n + 3 * state->num_textures > G9P_PDS_MAX_DMAS;
 
    for (unsigned t = 0; t < state->num_textures; t++) {
       const struct pvr_descriptor_set *set = desc->sets[state->textures[t].set];
@@ -1936,6 +1938,9 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
                        "G9P: fragment uniform program needs %u DMAs (maximum %u)",
                        n, G9P_FS_MAX_DMAS);
 
+   if (n > G9P_PDS_MAX_DMAS)
+      mesa_logw_once("G9P: a fragment shader's common store takes %u DMAs, over %u: the "
+                     "fragment job will hang", n, G9P_PDS_MAX_DMAS);
    /* data: the source addresses, then the control words; one DOUTD each */
    ctrl[n - 1] |= BITFIELD_BIT(31);
    for (unsigned i = 0; i < n; i++) {
@@ -2389,8 +2394,20 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
    for (unsigned k = 0; k < state->num_buffers; k++) {
       if (!state->vs_buf_dwords[k])
          continue;
-      /* in chunks: one DOUTD of 129 dwords left the vertex uniforms wrong (dEQP ubo) */
-      const unsigned chunk = g9p_env()->vs_dma_chunk;
+      /*
+       * in chunks: one DOUTD of 129 dwords left the vertex uniforms wrong (dEQP ubo);
+       * of 128 when 64 would take the program past its data (G9P_PDS_MAX_DMAS)
+       */
+      unsigned chunk = g9p_env()->vs_dma_chunk;
+
+      if (chunk == 64) {
+         unsigned need = 1;
+
+         for (unsigned j = 0; j < state->num_buffers; j++)
+            need += vs_addrs[j] ? DIV_ROUND_UP(state->vs_buf_dwords[j], 64) : 0;
+         if (need > G9P_PDS_MAX_DMAS)
+            chunk = 128;
+      }
 
       for (unsigned d = 0; vs_addrs[k] && d < state->vs_buf_dwords[k]; d += chunk) {
          src[n] = vs_addrs[k] + 4 * d;
@@ -2398,6 +2415,9 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
       }
       dest += state->vs_buf_dwords[k];
    }
+   if (n > G9P_PDS_MAX_DMAS)
+      mesa_logw_once("G9P: a vertex shader's common store takes %u DMAs, over %u", n,
+                     G9P_PDS_MAX_DMAS);
    ctrl[n - 1] |= BITFIELD_BIT(31);
    if (g9p_env()->vsu_log) {
       fprintf(stderr, "g9p: vs uniforms pipeline %u: %u buffers, block %u dwords:", state->id,
