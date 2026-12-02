@@ -36,6 +36,77 @@
 static_assert(ARRAY_SIZE(((struct pvr_g9p_compute_state *)0)->buffers) == G9P_MAX_BUFFERS,
               "pvr_pipeline.h sizes the shader's buffer slots by G9P_MAX_BUFFERS");
 
+/* A single PDS task can address 128 data registers. */
+#define G9P_CS_MAX_DMAS (128 / 3)
+static_assert(G9P_CS_TEX_BASE + 10 * G9P_MAX_TEXTURES <= 256,
+              "the sample encodes 8-bit common-store dwords");
+
+struct g9p_compute_texture_dma {
+   uint64_t address;
+   unsigned destination;
+   unsigned dwords;
+};
+
+/* Return a live descriptor address. Command recording never copies an image
+ * or sampler descriptor: the binding task fetches its words at execution.
+ */
+static const struct pvr_descriptor_set_layout_binding *
+g9p_compute_descriptor(const struct pvr_descriptor_state *desc, unsigned set_index,
+                       unsigned binding, unsigned index, unsigned offset,
+                       unsigned size, uint64_t *addr)
+{
+   if (set_index >= ARRAY_SIZE(desc->sets))
+      return NULL;
+   const struct pvr_descriptor_set *set = desc->sets[set_index];
+   if (!set || binding >= set->layout->binding_count)
+      return NULL;
+   const struct pvr_descriptor_set_layout_binding *b = &set->layout->bindings[binding];
+   if (index >= b->descriptor_count || offset > b->stride || size > b->stride - offset)
+      return NULL;
+   const uint64_t start = b->offset + (uint64_t)index * b->stride + offset;
+   if (start > set->size || size > set->size - start)
+      return NULL;
+   *addr = set->dev_addr.addr + start;
+   return b;
+}
+
+static bool
+g9p_compute_texture_dmas(const struct pvr_g9p_compute_state *state,
+                         const struct pvr_descriptor_state *desc, uint64_t fetch_sampler,
+                         struct g9p_compute_texture_dma *dmas)
+{
+   for (unsigned i = 0; i < state->num_textures; i++) {
+      const struct g9p_texture_binding *tex = &state->textures[i];
+      uint64_t image_address, sampler_address = fetch_sampler;
+      const struct pvr_descriptor_set_layout_binding *image =
+         g9p_compute_descriptor(desc, tex->set, tex->binding, tex->index, 0, 16, &image_address);
+      if (!image || tex->plane ||
+          (image->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+           image->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE))
+         return false;
+
+      if (tex->sampler_binding >= 0) {
+         const struct pvr_descriptor_set_layout_binding *sampler =
+            g9p_compute_descriptor(desc, tex->sampler_set, tex->sampler_binding,
+                                   tex->sampler_index, 0, 8, &sampler_address);
+         if (!sampler || sampler->type != VK_DESCRIPTOR_TYPE_SAMPLER)
+            return false;
+      } else if (tex->sampler_binding != G9P_FETCH_SAMPLER &&
+                 image->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+         if (!g9p_compute_descriptor(desc, tex->set, tex->binding, tex->index,
+                                     sizeof(struct pvr_image_descriptor), 8, &sampler_address))
+            return false;
+      }
+      dmas[2 * i] = (struct g9p_compute_texture_dma){
+         image_address, g9p_tex_state(G9P_CS_TEX_BASE, i), 4
+      };
+      dmas[2 * i + 1] = (struct g9p_compute_texture_dma){
+         sampler_address, g9p_tex_sampler(G9P_CS_TEX_BASE, state->num_textures, i), 2
+      };
+   }
+   return true;
+}
+
 /* Kernel task data: DOUTU source, local-ID and workgroup-ID control words */
 #define G9P_KERNEL_DATA_DWORDS 8
 
@@ -180,6 +251,8 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    if (result != VK_SUCCESS)
       goto out;
 
+   state->num_textures = shader.num_textures;
+   memcpy(state->textures, shader.textures, shader.num_textures * sizeof(shader.textures[0]));
    state->num_buffers = shader.num_buffers;
    for (unsigned i = 0; i < shader.num_buffers; i++) {
       state->buffers[i].set = shader.buffers[i].set;
@@ -225,9 +298,13 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       state->local_size[0] * state->local_size[1] * state->local_size[2];
    const uint32_t count = threads | threads << 16;
    struct pvr_suballoc_bo *uniforms_bo;
-   uint32_t uniforms[2 * G9P_MAX_BUFFERS + 1] = { 0 };
-   uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 1) + 4] = { 0 };
-   uint32_t bind_code[G9P_MAX_BUFFERS + 2];
+   uint32_t uniforms[2 * G9P_MAX_BUFFERS + 4] = { 0 };
+   uint32_t bind_data[128] = { 0 };
+   uint32_t bind_code[G9P_CS_MAX_DMAS + 1];
+   struct g9p_compute_texture_dma texture_dmas[2 * G9P_MAX_TEXTURES];
+   const unsigned common_dwords = state->num_textures
+      ? g9p_tex_sampler(G9P_CS_TEX_BASE, state->num_textures, state->num_textures)
+      : 2 * n + 1;
    uint32_t kernel_data[G9P_KERNEL_DATA_DWORDS] = { 0 }, kernel_code[8];
    bool from_uniforms[G9P_MAX_BUFFERS] = { false };
    struct pvr_pds_upload bind, kernel;
@@ -264,8 +341,24 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
    uniforms[2 * n] = count;
+   const unsigned fetch_sampler_dword = 2 * n + 2;
+   unsigned upload_dwords = 2 * n + 1;
+   if (state->num_textures) {
+      const VkSamplerCreateInfo fetch_info = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .maxLod = VK_LOD_CLAMP_NONE,
+      };
+      const uint64_t fetch_sampler = pvr_arch_g9p_pack_sampler(&fetch_info);
+      memcpy(&uniforms[fetch_sampler_dword], &fetch_sampler, sizeof(fetch_sampler));
+      upload_dwords = fetch_sampler_dword + 2;
+   }
    result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, uniforms,
-                                               sizeof(uint32_t) * (2 * n + 1),
+                                               sizeof(uint32_t) * upload_dwords,
                                                &uniforms_bo);
    if (result != VK_SUCCESS)
       return result;
@@ -275,12 +368,24 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     * control word per transfer: Rogue DOUTD src1, last (bit 31), common
     * store (bit 28), destination dword << 13, dwords.
     */
-   ctrl0 = 2 * (n + 1);
-   for (unsigned k = 0; k <= n; k++) {
+   const unsigned buffer_transfers = n + 1;
+   const unsigned transfers = buffer_transfers + 2 * state->num_textures;
+   if (transfers > G9P_CS_MAX_DMAS)
+      return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G9P: compute PDS binding table is full");
+   if (!g9p_compute_texture_dmas(state, desc, uniforms_bo->dev_addr.addr + 4 * fetch_sampler_dword,
+                                 texture_dmas))
+      return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G9P: invalid compute texture descriptor");
+   ctrl0 = 2 * transfers;
+   for (unsigned k = 0; k < transfers; k++) {
       uint64_t src;
       uint32_t dest = 2 * k, dwords = 2;
 
-      if (k < n && !from_uniforms[k] && state->buffers[k].set != G9P_PUSH_CONSTANTS &&
+      if (k >= buffer_transfers) {
+         const struct g9p_compute_texture_dma *dma = &texture_dmas[k - buffer_transfers];
+         src = dma->address;
+         dest = dma->destination;
+         dwords = dma->dwords;
+      } else if (k < n && !from_uniforms[k] && state->buffers[k].set != G9P_PUSH_CONSTANTS &&
           state->buffers[k].set != G9P_NUM_WORKGROUPS) {
          const struct pvr_descriptor_set *set = desc->sets[state->buffers[k].set];
          /* an array's element (Zink keeps all storage buffers in one array) */
@@ -305,7 +410,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       bind_data[ctrl0 + k] =
          (k == n ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
       bind_code[nc++] = g9p_pds_dout(G9P_DOUTD, k, G9P_PDS_DATA, ctrl0 + k,
-                                     k == n ? G9P_PDS_END : 0);
+                                     k == transfers - 1 ? G9P_PDS_END : 0);
    }
    bind_code[nc++] = g9p_pds_halt();
    /*
@@ -313,7 +418,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     * avoids a zero data-size field without changing its DOUTD operands;
     * bind_data is zero-initialized, including the unused second block.
     */
-   bind_dwords = MAX2(ALIGN_POT(ctrl0 + n + 1, 4), 8);
+   bind_dwords = MAX2(ALIGN_POT(ctrl0 + transfers, 4), 8);
 
    result = pvr_arch_cmd_buffer_upload_pds(cmd_buffer, bind_data, bind_dwords,
                                            ROGUE_CDMCTRL_KERNEL1_DATA_ADDR_ALIGNMENT,
@@ -369,9 +474,11 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t tg_alloc = MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, 16), 1);
    {
       struct pvr_csb *csb = &sub_cmd->control_stream;
-      const struct g9p_cdm_record bind_rec =
+      struct g9p_cdm_record bind_rec =
          g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
                           bind.code_offset);
+      if (state->num_textures)
+         bind_rec.w[6] = G9P_CDM_ONE_THREAD | DIV_ROUND_UP(common_dwords, 16);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
          G9P_CDM_KERNEL_REGS(state->bank1_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
@@ -394,7 +501,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                     (void *)device, (void *)state, group_count[0], group_count[1],
                     group_count[2], state->local_size[0], state->local_size[1],
                     state->local_size[2], state->num_regs, state->bank1_regs, n,
-                    2 * n + 1, state->shared_size, tg_alloc, bind_dwords,
+                    common_dwords, state->shared_size, tg_alloc, bind_dwords,
                     bind_rec.w[0], kernel_rec.w[0], kernel_data[1],
                     sub_cmd->g9p_trace_id, sub_cmd->g9p_trace_dispatch_count);
       }

@@ -16,6 +16,7 @@
 #include "util/format/u_formats.h"
 
 #include "g9p_formats.h"
+#include "g9p_texture_binding.h"
 
 #include "g9p_a9.h"
 /*
@@ -35,7 +36,6 @@
  * the coefficient count (6 bits) two per vec4 with W
  */
 #define G9P_MAX_VARYINGS 30
-#define G9P_MAX_TEXTURES 16
 /*
  * Texture state in the common store (Apple's layout for n textures, metal-tt):
  * texture t's state (8 dwords) at dword 8t, its sampler (2 dwords) at 8n + 2t,
@@ -46,6 +46,11 @@
  * fragment code does).
  */
 #define G9P_VS_TEX_BASE (2 * G9P_MAX_BUFFERS)
+/* The compute count follows the last buffer pair. Texture states start on an
+ * eight-dword boundary after every possible pair and the count. This preserves
+ * the buffer/count ABI even when texture instructions precede the last SSBO.
+ */
+#define G9P_CS_TEX_BASE ((2u * G9P_MAX_BUFFERS + 8u) & ~7u)
 /*
  * Vertex shaders: the first dwords of each buffer they read at constant offsets, copied into
  * the common store per draw from g9p_vs_buf_base() (the buffers in slot order,
@@ -251,12 +256,7 @@ struct g9p_shader {
     * -1 for a combined one, whose sampler follows its image)
     */
    unsigned num_textures;
-   struct {
-      unsigned set, binding, index;
-      int sampler_set, sampler_binding;
-      unsigned sampler_index;
-      unsigned plane; /* a multi-planar (YCbCr) image's plane, nir_tex_src_plane */
-   } textures[G9P_MAX_TEXTURES];
+   struct g9p_texture_binding textures[G9P_MAX_TEXTURES];
 };
 
 const struct spirv_to_nir_options *g9p_spirv_options(void);

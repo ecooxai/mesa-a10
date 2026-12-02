@@ -17,6 +17,7 @@
 #include "vk_object.h"
 #include "vk_graphics_state.h"
 
+#include "g9p_texture_binding.h"
 #include "pvr_common.h"
 #include "pvr_csb.h"
 #include "pvr_device_info.h"
@@ -122,6 +123,8 @@ struct pvr_pipeline {
 /* Apple G9P (has_apple_g9p): the shader and what its dispatches load */
 struct pvr_g9p_compute_state {
    struct pvr_suballoc_bo *shader_bo;
+   unsigned num_textures;
+   struct g9p_texture_binding textures[G9P_MAX_TEXTURES];
    unsigned num_buffers;
    struct {
       unsigned set, binding;

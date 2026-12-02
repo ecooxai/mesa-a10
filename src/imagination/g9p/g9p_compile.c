@@ -145,6 +145,7 @@ g9p_a9_bank1_limit(unsigned threads)
 #define G9P_MAX_IF_DEPTH (63 - 3)
 /* nir_tex_instr.backend_flags: a seamful cube's gradients, for the hardware */
 #define G9P_TEX_NATIVE_GRADIENTS 1
+#define G9P_TEX_COMPUTE_FETCH 2
 
 static const struct spirv_to_nir_options spirv_options = {
    .environment = NIR_SPIRV_VULKAN,
@@ -2703,6 +2704,10 @@ sampler_key(nir_tex_instr *tex, int *set, int *binding, unsigned *index)
 
    *set = *binding = -1;
    *index = 0;
+   if (tex->backend_flags & G9P_TEX_COMPUTE_FETCH) {
+      *binding = G9P_FETCH_SAMPLER;
+      return false;
+   }
    if (s < 0 || t < 0)
       return false;
 
@@ -2815,16 +2820,25 @@ count_textures(nir_function_impl *impl)
 }
 
 static unsigned
+tex_base_dword(const struct g9p_ctx *ctx)
+{
+   if (ctx->stage == MESA_SHADER_VERTEX)
+      return G9P_VS_TEX_BASE;
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9)
+      return G9P_CS_TEX_BASE;
+   return 0;
+}
+
+static unsigned
 tex_state_dword(const struct g9p_ctx *ctx, unsigned slot)
 {
-   return g9p_tex_state(ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE : 0, slot);
+   return g9p_tex_state(tex_base_dword(ctx), slot);
 }
 
 static unsigned
 tex_sampler_dword(const struct g9p_ctx *ctx, unsigned slot)
 {
-   return g9p_tex_sampler(ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE : 0,
-                          ctx->tex_total, slot);
+   return g9p_tex_sampler(tex_base_dword(ctx), ctx->tex_total, slot);
 }
 
 /* The varying component an SSA scalar is a plain load of, or -1 */
@@ -3173,9 +3187,13 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
 
    if (tex->op == nir_texop_txd)
       return emit_tex_grad(ctx, tex);
+   const bool gather = tex->op == nir_texop_tg4 && tex->is_array &&
+      tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_shadow &&
+      !tex->is_sparse && !tex->array_is_lowered_cube && !tex->is_gather_implicit_lod &&
+      tex->component == 0 && !nir_tex_instr_has_explicit_tg4_offsets(tex);
    if (ctx->stage != MESA_SHADER_FRAGMENT || ci < 0 || slot < 0 || (cube && tex->is_array) ||
        (!cube && !is3d && tex->sampler_dim != GLSL_SAMPLER_DIM_2D) ||
-       (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
+       (!gather && tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
       fprintf(stderr, "g9p: only plain samples of 2D arrays, cubes and 3D textures\n");
       return false;
    }
@@ -3210,6 +3228,8 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
    g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
    (*g9p_code_word(ctx->c, at)) = ((*g9p_code_word(ctx->c, at)) & ~0x0f00) |
                    (cube ? G9P_TEX_CUBE : is3d ? G9P_TEX_3D : G9P_TEX_2D_ARRAY) << 8;
+   if (gather)
+      *g9p_code_word(ctx->c, at + 3) |= 0x4000;
    sample_lod(ctx, tex, at, lod);
    extras_patch(ctx, at, &extras);
    note_sample(ctx, tex, at);
@@ -3255,7 +3275,7 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
  * index here.
  */
 static bool
-emit_tex_vertex(struct g9p_ctx *ctx, nir_tex_instr *tex)
+emit_tex_explicit_regs(struct g9p_ctx *ctx, nir_tex_instr *tex)
 {
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
    const bool is3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
@@ -3362,16 +3382,28 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
    int slot = texture_slot(ctx, tex);
    int first, second, dst;
 
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9) {
+      if (getenv("G9P_NO_COMPUTE_TEXTURES") ||
+          tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+          tex->is_shadow || (tex->op != nir_texop_txs && tex->op != nir_texop_txl))
+         return false;
+      if (tex->op == nir_texop_txs)
+         return emit_txs(ctx, tex);
+      return emit_tex_explicit_regs(ctx, tex);
+   }
    if (tex->op == nir_texop_txs)
       return emit_txs(ctx, tex);
    if (ctx->stage == MESA_SHADER_VERTEX)
-      return emit_tex_vertex(ctx, tex);
+      return emit_tex_explicit_regs(ctx, tex);
    if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
       return emit_tex_layered(ctx, tex);
+   const bool gather = tex->op == nir_texop_tg4 && !tex->is_shadow &&
+      !tex->is_sparse && !tex->array_is_lowered_cube && !tex->is_gather_implicit_lod &&
+      tex->component == 0 && !nir_tex_instr_has_explicit_tg4_offsets(tex);
    if (ctx->stage != MESA_SHADER_FRAGMENT || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        tex->is_array || ci < 0 || slot < 0 ||
-       (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
+       (!gather && tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
       fprintf(stderr, "g9p: only plain 2D samples of combined image samplers so far\n");
       return false;
    }
@@ -3425,6 +3457,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
          const unsigned at = ctx->c->n;
 
          g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
+         if (gather)
+            *g9p_code_word(ctx->c, at + 3) |= 0x4000;
          sample_lod(ctx, tex, at, lod);
          extras_patch(ctx, at, &extras);
          note_sample(ctx, tex, at);
@@ -5649,6 +5683,8 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    else
       nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
    tex->op = nir_texop_txl;
+   if (data)
+      tex->backend_flags |= G9P_TEX_COMPUTE_FETCH;
    return true;
 }
 
@@ -5764,7 +5800,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       }
       /* A9 compute reads texels with the sampler's read form and the fetch sampler (g9p_a9_tex.h) */
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
-      NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow,
+               stage == MESA_SHADER_COMPUTE && !out->a9 ? nir : NULL);
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_half_packing, nir_metadata_control_flow,
                (void *)(uintptr_t)(out->a9 && stage == MESA_SHADER_COMPUTE));
    }
