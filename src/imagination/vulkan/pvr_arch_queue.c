@@ -751,13 +751,23 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
                  sub_cmd->g9p_trace_dispatch_count);
    }
 
-   /* G9P_SYNC: wait for each compute job too */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC") &&
-       vk_sync_wait(&device->vk, sync, 0, VK_SYNC_WAIT_COMPLETE,
-                    os_time_get_absolute_timeout(3000000000ull)) != VK_SUCCESS)
-      fprintf(stderr, "g9p: compute job timed out\n");
-   else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC"))
-      fprintf(stderr, "g9p: compute job done\n");
+   /*
+    * Workaround for stock A10 powervr.ko write_compute_command() bug:
+    * the kernel writes raw seq (entryIdx=0) instead of sched_token(seq) into
+    * compute commands, so two in-flight compute jobs collide in the RTKit DAG
+    * ("DAG: Non Sequential Stamp Updates seen"). Waiting for each compute job
+    * to retire keeps at most one compute job live in the DAG at a time.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       !getenv("G9P_NO_COMPUTE_SYNC")) {
+      VkResult wait_res = vk_sync_wait(&device->vk, sync, 0,
+                                       VK_SYNC_WAIT_COMPLETE,
+                                       os_time_get_absolute_timeout(5000000000ull));
+      if (wait_res != VK_SUCCESS)
+         fprintf(stderr, "g9p: compute job timed out (%d)\n", wait_res);
+      else if (getenv("G9P_SYNC"))
+         fprintf(stderr, "g9p: compute job done\n");
+   }
 
    pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
 
