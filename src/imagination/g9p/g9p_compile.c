@@ -361,6 +361,8 @@ struct g9p_ctx {
    bool point_size;     /* a point pipeline's vertex shader: the size is the last output */
    int psize_reg;
    int vertex_reg, instance_reg; /* vertex shaders: r0-r1, or copies of them */
+   unsigned vertex_id_last_use, instance_id_last_use;
+   bool vertex_id_freed, instance_id_freed;
    bool reserve_st_low; /* the mask stack is r15, reserved (compile_back()) */
    unsigned reserve_low;    /* r11-r14 for address work, after running out (compile_back()) */
    unsigned ip;
@@ -540,6 +542,21 @@ alloc_reg(struct g9p_ctx *ctx)
    if (ctx->pending_pairs) {
       flush_loads(ctx);
       return alloc_reg(ctx);
+   }
+   /*
+    * Last resort before running out: the low registers kept for what must reach r15
+    * (reserve_low), when they are free right now. Scalar ALU temps fit there as well as
+    * anywhere; evict_low() moves them out again for an address pair or a one-source
+    * operand (VS-f389e5e2: r11-r14 free with bank 0's homes exhausted, 64 -> 85 registers)
+    */
+   if (ctx->reserve_low) {
+      for (unsigned r = 7; r <= 14 && r < VALUE_REGS(ctx); r++) {
+         if (!(ctx->busy & BITFIELD64_BIT(r))) {
+            ctx->busy |= BITFIELD64_BIT(r);
+            ctx->max_reg = MAX2(ctx->max_reg, r);
+            return r;
+         }
+      }
    }
    ctx->oom_low = false;
    dump_busy(ctx);
@@ -1137,6 +1154,24 @@ walk_liveness(struct g9p_ctx *ctx, struct exec_list *list, bool uses)
                }
             } else {
                nir_foreach_src(instr, use_src, ctx);
+               if (ctx->stage == MESA_SHADER_VERTEX &&
+                   instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_input) {
+                     const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+                     const unsigned loc = sem.location - VERT_ATTRIB_GENERIC0;
+                     if (loc < G9P_MAX_ATTRIBS && ctx->attribs[loc].present) {
+                        unsigned end = ctx->ip;
+                        for (unsigned l = 0; l < ctx->num_loops; l++)
+                           if (ctx->loops[l].start <= ctx->ip && ctx->ip <= ctx->loops[l].end)
+                              end = MAX2(end, ctx->loops[l].end);
+                        if (ctx->attribs[loc].per_instance)
+                           ctx->instance_id_last_use = MAX2(ctx->instance_id_last_use, end);
+                        else
+                           ctx->vertex_id_last_use = MAX2(ctx->vertex_id_last_use, end);
+                     }
+                  }
+               }
             }
          }
          break;
@@ -1395,16 +1430,16 @@ emit_select(struct g9p_ctx *ctx, unsigned cond, bool is_float, int a, int b, int
    g9p_pop_levels(ctx->c, ctx->st, 1);
 }
 
-/* dst = (a COND b) ? x : y, with constant x and y */
+/* dst = (a COND b) ? x : y, with constant x and y (no temp registers needed) */
 static bool
 emit_select_const(struct g9p_ctx *ctx, unsigned cond, bool is_float, int a, int b,
                   uint32_t x, uint32_t y, int dst)
 {
-   int rx = const_reg(ctx, x), ry = const_reg(ctx, y);
-
-   if (rx < 0 || ry < 0)
-      return false;
-   emit_select(ctx, cond, is_float, a, b, rx, ry, dst);
+   g9p_mov_imm(ctx->c, dst, y);
+   g9p_cmp_reg(ctx->c, cond, a, b, is_float);
+   g9p_push_if(ctx->c, ctx->st, false);
+   g9p_mov_imm(ctx->c, dst, x);
+   g9p_pop_levels(ctx->c, ctx->st, 1);
    return true;
 }
 
@@ -1591,6 +1626,47 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       g9p_mov_imm(ctx->c, dst, imm);
       ctx->reg[key(&alu->def, 0)] = dst;
       return true;
+   }
+
+   /* b32csel with constant true/false value(s): write immediates directly to dst
+    * instead of holding up to two extra const_reg temporaries across the compare. */
+   if (alu->op == nir_op_b32csel) {
+      uint32_t imm1 = 0, imm2 = 0;
+      const bool c1 = is_const(s[1], &imm1), c2 = is_const(s[2], &imm2);
+
+      if (c1 || c2) {
+         ctx->zero_temp = -1;
+         ctx->share_zero = true;
+         r[0] = src_reg(ctx, s[0]);
+         if (r[0] >= 0 && !c1)
+            r[1] = src_reg(ctx, s[1]);
+         if (r[0] >= 0 && (c1 || r[1] >= 0) && !c2)
+            r[2] = src_reg(ctx, s[2]);
+         const int zero = (r[0] >= 0 && (c1 || r[1] >= 0) && (c2 || r[2] >= 0))
+            ? (ctx->zero_temp >= 0 ? ctx->zero_temp : const_reg(ctx, 0))
+            : -1;
+         ctx->share_zero = false;
+         if (zero < 0)
+            return false;
+         dst = alloc_reg(ctx);
+         if (dst < 0)
+            return false;
+         ctx->reg[key(&alu->def, 0)] = dst;
+         /* cond == 0 ? y : x */
+         if (c1)
+            g9p_mov_imm(ctx->c, dst, imm1);
+         else
+            g9p_add_imm(ctx->c, dst, r[1], 0);
+         g9p_cmp_reg(ctx->c, G9P_EQ, r[0], zero, false);
+         g9p_push_if(ctx->c, ctx->st, false);
+         if (c2)
+            g9p_mov_imm(ctx->c, dst, imm2);
+         else
+            g9p_add_imm(ctx->c, dst, r[2], 0);
+         g9p_pop_levels(ctx->c, ctx->st, 1);
+         release(ctx, &alu->instr);
+         return true;
+      }
    }
 
    /* nothing is released between these: one zero serves every uniform operand's copy */
@@ -2244,6 +2320,7 @@ emit_attrib_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       g9p_alu2(ctx->c, G9P_IMUL, t, element, rs, false);
    }
    ctx->busy &= ~BITFIELD64_RANGE(rs, 2);
+   release(ctx, &intr->instr);
    if (offset) {
       if (offset < 64) {
          g9p_add_imm(ctx->c, t, t, offset);
@@ -3886,11 +3963,11 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    }
    case nir_intrinsic_load_vertex_id:
       /* r0 at entry (the vertex kick's DOUTW), pinned in vertex shaders */
-      ctx->reg[key(&intr->def, 0)] = 0;
+      ctx->reg[key(&intr->def, 0)] = ctx->vertex_reg;
       return true;
    case nir_intrinsic_load_instance_id:
       /* r1 at entry (the vertex kick's second DOUTW), pinned likewise */
-      ctx->reg[key(&intr->def, 0)] = 1;
+      ctx->reg[key(&intr->def, 0)] = ctx->instance_reg;
       return true;
    case nir_intrinsic_load_base_instance: {
       /* firstInstance: the draw's parameter slot holds it (g9p_cmd_draw()) */
@@ -4366,6 +4443,18 @@ emit_loop(struct g9p_ctx *ctx, nir_loop *loop)
    }
    else if (!getenv("G9P_LOOP_LEAK"))
       release_loop_end(ctx, lidx);
+   if (ctx->stage == MESA_SHADER_VERTEX && ctx->vertex_reg == 0) {
+      if (!ctx->vertex_id_freed && ctx->ip >= ctx->vertex_id_last_use) {
+         ctx->pinned &= ~BITFIELD64_BIT(0);
+         ctx->busy &= ~BITFIELD64_BIT(0);
+         ctx->vertex_id_freed = true;
+      }
+      if (!ctx->instance_id_freed && ctx->ip >= ctx->instance_id_last_use) {
+         ctx->pinned &= ~BITFIELD64_BIT(1);
+         ctx->busy &= ~BITFIELD64_BIT(1);
+         ctx->instance_id_freed = true;
+      }
+   }
    return true;
 }
 
@@ -4426,6 +4515,18 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
                fputc('\n', stderr);
             }
             expire_keys(ctx, ctx->ip, true, UINT_MAX);
+            if (ctx->stage == MESA_SHADER_VERTEX && ctx->vertex_reg == 0) {
+               if (!ctx->vertex_id_freed && ctx->ip >= ctx->vertex_id_last_use) {
+                  ctx->pinned &= ~BITFIELD64_BIT(0);
+                  ctx->busy &= ~BITFIELD64_BIT(0);
+                  ctx->vertex_id_freed = true;
+               }
+               if (!ctx->instance_id_freed && ctx->ip >= ctx->instance_id_last_use) {
+                  ctx->pinned &= ~BITFIELD64_BIT(1);
+                  ctx->busy &= ~BITFIELD64_BIT(1);
+                  ctx->instance_id_freed = true;
+               }
+            }
             if (getenv("G9P_BUSYTRACE")) {
                fprintf(stderr, "BT %u %u %#" PRIx64 " ", ctx->ip, util_bitcount64(ctx->busy & 0xffffffff),
                        ctx->busy & 0xffffffff);
@@ -4503,8 +4604,17 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
     * throughout (attribute loads). Fragment shaders: r0-r1 take the colour
     * output's halves at the end.
     */
-   if (ctx->stage == MESA_SHADER_VERTEX || ctx->stage == MESA_SHADER_FRAGMENT)
+   if (ctx->stage == MESA_SHADER_FRAGMENT)
       ctx->busy = ctx->pinned = BITFIELD64_RANGE(0, 2);
+   else if (ctx->stage == MESA_SHADER_VERTEX) {
+      ctx->busy = ctx->pinned = 0;
+      if (ctx->vertex_id_last_use)
+         ctx->busy |= BITFIELD64_BIT(0), ctx->pinned |= BITFIELD64_BIT(0);
+      if (ctx->instance_id_last_use)
+         ctx->busy |= BITFIELD64_BIT(1), ctx->pinned |= BITFIELD64_BIT(1);
+      ctx->vertex_id_freed = !ctx->vertex_id_last_use;
+      ctx->instance_id_freed = !ctx->instance_id_last_use;
+   }
    if (ctx->reserve_st_low)
       ctx->busy |= BITFIELD64_BIT(15), ctx->pinned |= BITFIELD64_BIT(15);
    /* 2D array and cube samples: their coordinates in r0-r3 (emit_tex_layered()) */
@@ -4515,6 +4625,7 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    ctx->instance_reg = 1;
    if (ctx->stage == MESA_SHADER_VERTEX && uses_layered_tex(impl)) {
       ctx->busy |= BITFIELD64_RANGE(0, 4), ctx->pinned |= BITFIELD64_RANGE(0, 4);
+      ctx->vertex_id_freed = ctx->instance_id_freed = true;
       ctx->vertex_reg = alloc_pair(ctx);
       if (ctx->vertex_reg < 0)
          return false;
@@ -5320,151 +5431,26 @@ hoist_outputs_across_cf(nir_shader *nir)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
-static bool
-hoist_vertex_outputs(nir_shader *nir)
-{
-   bool progress = false;
-
-   nir_foreach_function_impl (impl, nir) {
-      nir_index_instrs(impl);
-      nir_foreach_block (block, impl) {
-         if (block->cf_node.parent->type != nir_cf_node_function)
-            continue;
-         nir_foreach_instr_safe (instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-            if (intr->intrinsic != nir_intrinsic_store_output)
-               continue;
-            /* after the latest of its sources' definitions in this block */
-            nir_instr *after = NULL;
-            bool ok = true;
-
-            for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
-               nir_instr *def = nir_def_instr(intr->src[i].ssa);
-
-               if (def->block == block && (!after || after->index < def->index))
-                  after = def;
-            }
-            if (!after)
-               continue;
-            /* phis stay first in their block */
-            while (nir_instr_next(after) && nir_instr_next(after)->type == nir_instr_type_phi)
-               after = nir_instr_next(after);
-            if (nir_instr_next(after) == instr)
-               continue;
-            /* not past another store of the same output component */
-            for (nir_instr *it = nir_instr_next(after); it && it != instr; it = nir_instr_next(it)) {
-               if (it->type == nir_instr_type_intrinsic &&
-                   nir_instr_as_intrinsic(it)->intrinsic == nir_intrinsic_store_output &&
-                   nir_intrinsic_base(nir_instr_as_intrinsic(it)) == nir_intrinsic_base(intr) &&
-                   nir_intrinsic_component(nir_instr_as_intrinsic(it)) == nir_intrinsic_component(intr))
-                  ok = false;
-            }
-            if (!ok)
-               continue;
-            nir_instr_remove(instr);
-            nir_instr_insert_after(after, instr);
-            progress = true;
-         }
-      }
-      nir_progress(progress, impl, nir_metadata_control_flow);
-   }
-   return progress;
-}
 /*
- * Vertex shaders: an output store in a later top-level block than the values it stores
- * (nir_lower_io_to_temporaries puts every store at the end, after ANGLE's depth and flip
- * ifs) moved up to the end of the latest top-level block that defines one of them, for
- * hoist_vertex_outputs() to place right after its value. Otherwise every output computed
- * before such an if stayed live across it (the aquarium's fish shader: 20 output
- * components live at the end of its main block). Not past a store of the same output
- * component, a load of an output or a return.
+ * Vertex shaders with flush_outputs: a scalar decl_reg created by
+ * nir_convert_from_ssa (e.g. from nested if/else phis) whose sole read feeds a
+ * single top-level store_output keeps a register pinned across the entire
+ * shader. Rewriting each store_reg directly into a store_output lets
+ * emit_store_output() emit g9p_vs_output() inline in each branch and eliminates
+ * the decl_reg completely. VARYING_SLOT_POS.x stays top-level so
+ * g9p_end_vertex() always has a final output.
  */
 static bool
-hoist_outputs_across_cf(nir_shader *nir)
+lower_output_decl_regs(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool progress = false;
 
    if (!impl)
       return false;
-   nir_index_blocks(impl);
-   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-      if (node->type != nir_cf_node_block)
-         continue;
-      nir_block *block = nir_cf_node_as_block(node);
 
-      nir_foreach_instr_safe(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic ||
-             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_output)
-            continue;
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         nir_block *target = NULL;
-         bool ok = true;
+   nir_metadata_require(impl, nir_metadata_block_index);
 
-         for (unsigned i = 0; ok && i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
-            nir_block *b = nir_def_instr(intr->src[i].ssa)->block;
-
-            /* a top-level block's values dominate all the code after it */
-            ok = b->cf_node.parent->type == nir_cf_node_function;
-            if (ok && (!target || b->index > target->index))
-               target = b;
-         }
-         if (!ok || !target || target == block)
-            continue;
-         /* what lies between: the blocks after the target, then this block up to the store */
-         nir_foreach_block(b, impl) {
-            if (!ok || b->index <= target->index || b->index > block->index)
-               continue;
-            nir_foreach_instr(it, b) {
-               if (it == instr)
-                  break;
-               if (it->type == nir_instr_type_jump &&
-                   nir_instr_as_jump(it)->type != nir_jump_break &&
-                   nir_instr_as_jump(it)->type != nir_jump_continue)
-                  ok = false;
-               if (it->type != nir_instr_type_intrinsic)
-                  continue;
-               nir_intrinsic_instr *other = nir_instr_as_intrinsic(it);
-
-               if (other->intrinsic == nir_intrinsic_load_output ||
-                   other->intrinsic == nir_intrinsic_load_per_vertex_output ||
-                   (other->intrinsic == nir_intrinsic_store_output &&
-                    nir_intrinsic_base(other) == nir_intrinsic_base(intr) &&
-                    nir_intrinsic_component(other) == nir_intrinsic_component(intr)))
-                  ok = false;
-            }
-         }
-         if (!ok)
-            continue;
-         nir_instr_remove(instr);
-         nir_instr_insert(nir_after_block_before_jump(target), instr);
-         progress = true;
-      }
-   }
-   return nir_progress(progress, impl, nir_metadata_control_flow);
-}
-
-/*
- * Vertex shaders under register pressure: a scalar store_output of a phi at an
- * if/else merge keeps that phi alive as a decl_reg across the whole shader
- * until the final block. Pushing the store_output into the phi's incoming
- * blocks lets each branch emit g9p_vs_output() directly and kills the decl_reg.
- * VARYING_SLOT_POS component 0 stays top-level so g9p_end_vertex() always has
- * an output to end the shader with.
- */
-static bool
-push_output_phi_stores(nir_shader *nir)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   bool total_progress = false;
-
-   if (!impl)
-      return false;
-
-   /* Bail if any output is read back, and count stores per (location, comp). */
    unsigned slot_stores[NUM_TOTAL_VARYING_SLOTS][4] = { 0 };
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -5483,76 +5469,124 @@ push_output_phi_stores(nir_shader *nir)
       }
    }
 
-   bool eligible[NUM_TOTAL_VARYING_SLOTS][4] = { 0 };
-   for (unsigned loc = 0; loc < NUM_TOTAL_VARYING_SLOTS; loc++) {
-      for (unsigned c = 0; c < 4; c++) {
-         if (slot_stores[loc][c] != 1)
-            continue;
-         if (loc == VARYING_SLOT_POS && c == 0)
-            continue;
-         if (loc == VARYING_SLOT_PSIZ)
-            continue;
-         if (loc == VARYING_SLOT_POS ||
-             (loc >= VARYING_SLOT_VAR0 && loc < VARYING_SLOT_VAR0 + G9P_MAX_VARYINGS))
-            eligible[loc][c] = true;
-      }
-   }
+   nir_builder b = nir_builder_create(impl);
+   nir_block *start = nir_start_block(impl);
+   nir_foreach_instr_safe(instr, start) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *decl = nir_instr_as_intrinsic(instr);
+      if (decl->intrinsic != nir_intrinsic_decl_reg)
+         continue;
+      if (nir_intrinsic_num_components(decl) != 1 ||
+          nir_intrinsic_bit_size(decl) != 32 ||
+          nir_intrinsic_num_array_elems(decl) != 0)
+         continue;
 
-   bool progress;
-   do {
-      progress = false;
-      nir_foreach_block_reverse(block, impl) {
-         nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
-         if (!prev || prev->type != nir_cf_node_if)
-            continue;
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_store_output)
-               continue;
-            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-            const unsigned comp = nir_intrinsic_component(intr);
-            if (sem.location >= NUM_TOTAL_VARYING_SLOTS || comp >= 4 ||
-                !eligible[sem.location][comp])
-               continue;
-            nir_src *offset = nir_get_io_offset_src(intr);
-            if (nir_src_num_components(intr->src[0]) != 1 ||
-                nir_src_bit_size(intr->src[0]) != 32 ||
-                !nir_src_is_const(*offset) || nir_src_as_uint(*offset))
-               continue;
-            nir_instr *def_instr = nir_def_instr(intr->src[0].ssa);
-            if (def_instr->type != nir_instr_type_phi || def_instr->block != block)
-               continue;
-            /* Ensure no jump before this store in block */
-            bool has_jump = false;
-            nir_foreach_instr(it, block) {
-               if (it == instr)
-                  break;
-               if (it->type == nir_instr_type_jump) {
-                  has_jump = true;
-                  break;
-               }
+      nir_intrinsic_instr *load = NULL;
+      unsigned num_stores = 0;
+      bool ok = true;
+      nir_foreach_use(use, &decl->def) {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent->type != nir_instr_type_intrinsic) {
+            ok = false;
+            break;
+         }
+         nir_intrinsic_instr *u = nir_instr_as_intrinsic(parent);
+         if (u->intrinsic == nir_intrinsic_load_reg &&
+             use == &u->src[0] && nir_intrinsic_base(u) == 0) {
+            if (load) {
+               ok = false;
+               break;
             }
-            if (has_jump)
-               continue;
-            nir_phi_instr *phi = nir_instr_as_phi(def_instr);
-            nir_foreach_phi_src(psrc, phi) {
-               nir_intrinsic_instr *copy =
-                  nir_instr_as_intrinsic(nir_instr_clone(nir, instr));
-               nir_instr_insert(nir_after_block_before_jump(psrc->pred), &copy->instr);
-               nir_src_rewrite(&copy->src[0], psrc->src.ssa);
-            }
-            nir_instr_remove(instr);
-            if (nir_def_is_unused(&phi->def))
-               nir_instr_remove(&phi->instr);
-            progress = true;
-            total_progress = true;
+            load = u;
+         } else if (u->intrinsic == nir_intrinsic_store_reg &&
+                    use == &u->src[1] && nir_intrinsic_base(u) == 0 &&
+                    nir_intrinsic_write_mask(u) == 1) {
+            num_stores++;
+         } else {
+            ok = false;
+            break;
          }
       }
-   } while (progress);
+      if (!ok || !load || !num_stores)
+         continue;
 
-   return nir_progress(total_progress, impl, nir_metadata_control_flow);
+      if (!list_is_singular(&load->def.uses))
+         continue;
+      nir_src *load_use = list_first_entry(&load->def.uses, nir_src, use_link);
+      if (nir_src_is_if(load_use))
+         continue;
+      nir_instr *out_parent = nir_src_use_instr(load_use);
+      if (out_parent->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *out_intr = nir_instr_as_intrinsic(out_parent);
+      if (out_intr->intrinsic != nir_intrinsic_store_output ||
+          load_use != &out_intr->src[0] ||
+          out_intr->num_components != 1 ||
+          !nir_src_is_const(out_intr->src[1]) ||
+          nir_src_as_uint(out_intr->src[1]) != 0 ||
+          out_intr->instr.block->cf_node.parent->type != nir_cf_node_function ||
+          load->instr.block->cf_node.parent->type != nir_cf_node_function)
+         continue;
+
+      const nir_io_semantics sem = nir_intrinsic_io_semantics(out_intr);
+      const unsigned comp = nir_intrinsic_component(out_intr);
+      if (sem.location >= NUM_TOTAL_VARYING_SLOTS || comp >= 4 ||
+          slot_stores[sem.location][comp] != 1)
+         continue;
+      /*
+       * Position and the varyings only. Not VARYING_SLOT_PSIZ: point pipelines
+       * hold psize_reg until g9p_end_vertex()
+       */
+      if (sem.location == VARYING_SLOT_PSIZ ||
+          !(sem.location == VARYING_SLOT_POS ||
+            (sem.location >= VARYING_SLOT_VAR0 &&
+             sem.location < VARYING_SLOT_VAR0 + G9P_MAX_VARYINGS)))
+         continue;
+      if (sem.location == VARYING_SLOT_POS && comp == 0)
+         continue;
+
+      /* Ensure every store_reg precedes the final load_reg in block order. */
+      nir_foreach_use(use, &decl->def) {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent == &load->instr)
+            continue;
+         if (parent->block->index > load->instr.block->index) {
+            ok = false;
+            break;
+         }
+      }
+      if (!ok)
+         continue;
+
+      /* Rewrite every store_reg into a direct store_output at its exact site. */
+      nir_foreach_use_safe(use, &decl->def) {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent == &load->instr)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(parent);
+         b.cursor = nir_before_instr(&st->instr);
+         nir_intrinsic_instr *no = nir_intrinsic_instr_create(nir, nir_intrinsic_store_output);
+         no->num_components = 1;
+         no->src[0] = nir_src_for_ssa(st->src[0].ssa);
+         no->src[1] = nir_src_for_ssa(nir_imm_int(&b, 0));
+         nir_intrinsic_set_base(no, nir_intrinsic_base(out_intr));
+         nir_intrinsic_set_range(no, nir_intrinsic_range(out_intr));
+         nir_intrinsic_set_write_mask(no, 1);
+         nir_intrinsic_set_component(no, comp);
+         nir_intrinsic_set_src_type(no, nir_intrinsic_src_type(out_intr));
+         nir_intrinsic_set_io_semantics(no, sem);
+         nir_builder_instr_insert(&b, &no->instr);
+         nir_instr_remove(&st->instr);
+      }
+
+      nir_instr_remove(&out_intr->instr);
+      nir_instr_remove(&load->instr);
+      nir_instr_remove(&decl->instr);
+      progress = true;
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
 /* A vertex shader value that holds no register: a constant, or a common-store dword (emit_mem()) */
@@ -5631,8 +5665,55 @@ sink_number(nir_block *block, uint32_t *key)
  * had 43 scalars live at once, and 47 registers with values parked above r31. Not in loops,
  * whose code runs again with the values of the round before.
  */
+/*
+ * Readonly SSBO loads in shaders without SSBO/global writes can be freely
+ * reordered and sunk to their uses to cut register pressure.
+ */
 static bool
-sink_vertex_values(nir_shader *nir, bool move_inputs)
+mark_readonly_ssbos_reorderable(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_store_ssbo:
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap:
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+            return false;
+         default:
+            break;
+         }
+      }
+   }
+
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_ssbo)
+            continue;
+         enum gl_access_qualifier access = nir_intrinsic_access(intr);
+         if ((access & ACCESS_NON_WRITEABLE) && !(access & ACCESS_CAN_REORDER)) {
+            nir_intrinsic_set_access(intr, access | ACCESS_CAN_REORDER);
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_all);
+}
+
+static bool
+sink_vertex_values(nir_shader *nir, bool move_inputs, bool move_ssbos)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool progress = false;
@@ -5666,8 +5747,10 @@ sink_vertex_values(nir_shader *nir, bool move_inputs)
          nir_instr *instr = order[i];
 
          if (instr->type != nir_instr_type_alu &&
-             !(move_inputs && instr->type == nir_instr_type_intrinsic &&
-               nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input))
+             !(instr->type == nir_instr_type_intrinsic &&
+               ((move_inputs && nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input) ||
+                (move_ssbos && nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ssbo &&
+                 (nir_intrinsic_access(nir_instr_as_intrinsic(instr)) & ACCESS_CAN_REORDER)))))
             continue;
          nir_def *def = nir_instr_def(instr);
          nir_instr *first = NULL;
@@ -5770,6 +5853,7 @@ rematerialize_loads(nir_shader *nir, bool every_use)
              intr->intrinsic != nir_intrinsic_load_interpolated_input &&
              intr->intrinsic != nir_intrinsic_load_frag_coord &&
              intr->intrinsic != nir_intrinsic_load_point_coord &&
+             intr->intrinsic != nir_intrinsic_get_ssbo_size &&
              !(intr->intrinsic == nir_intrinsic_load_input &&
                (nir->info.stage == MESA_SHADER_FRAGMENT || every_use)))
             continue;
@@ -5802,10 +5886,699 @@ rematerialize_loads(nir_shader *nir, bool every_use)
 }
 
 /*
+ * Under vertex/compute register pressure, rematerialize cheap 1-source + const
+ * address ALU (e.g. base + 4, base + 8) into the blocks where they are used so
+ * derived offsets do not stay live alongside their base across hundreds of
+ * instructions. Only clones when the non-const source has another use (so we
+ * do not keep a dead base alive) and the user is in a different block.
+ */
+static bool
+rematerialize_const_alu(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+            continue;
+         if (alu->op != nir_op_iadd && alu->op != nir_op_ishl &&
+             alu->op != nir_op_ushr && alu->op != nir_op_iand &&
+             alu->op != nir_op_ior)
+            continue;
+         bool c0 = nir_src_is_const(alu->src[0].src);
+         bool c1 = nir_src_is_const(alu->src[1].src);
+         if (c0 == c1)
+            continue;
+         nir_def *base = c0 ? alu->src[1].src.ssa : alu->src[0].src.ssa;
+         if (list_is_singular(&base->uses))
+            continue;
+
+         nir_foreach_use_safe(src, &alu->def) {
+            if (nir_src_is_if(src))
+               continue;
+            nir_instr *user = nir_src_use_instr(src);
+            if (user->type == nir_instr_type_phi || user->block == instr->block)
+               continue;
+            nir_instr *copy = nir_instr_clone(nir, instr);
+            nir_instr_insert_before(user, copy);
+            nir_src_rewrite(src, &nir_instr_as_alu(copy)->def);
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool
+is_cheap_uniform_tree(nir_def *def, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const || instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_get_ssbo_size)
+         return true;
+      if (intr->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(intr->src[1]))
+         return true;
+      if (intr->intrinsic == nir_intrinsic_load_push_constant && nir_src_is_const(intr->src[0]))
+         return true;
+      return false;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         return false;
+      unsigned n = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < n; i++) {
+         if (!is_cheap_uniform_tree(alu->src[i].src.ssa, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
+static nir_def *
+clone_uniform_tree(nir_shader *nir, nir_def *def, nir_instr *before)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const || instr->type == nir_instr_type_undef)
+      return def;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_instr *copy = nir_instr_clone(nir, instr);
+      nir_instr_insert_before(before, copy);
+      return nir_instr_def(copy);
+   }
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned n = nir_op_infos[alu->op].num_inputs;
+   nir_def *new_srcs[4] = { 0 };
+   for (unsigned i = 0; i < n; i++)
+      new_srcs[i] = clone_uniform_tree(nir, alu->src[i].src.ssa, before);
+   nir_instr *copy = nir_instr_clone(nir, instr);
+   nir_alu_instr *calu = nir_instr_as_alu(copy);
+   for (unsigned i = 0; i < n; i++)
+      calu->src[i].src = nir_src_for_ssa(new_srcs[i]);
+   nir_instr_insert_before(before, copy);
+   return &calu->def;
+}
+
+/*
+ * Under register pressure, rematerialize small ALU trees rooted strictly in
+ * constants, UBOs, push constants, and get_ssbo_size (e.g. WebGPU/Tint bounds
+ * checks `(arrayLength(&buf) >> shift) - 1`) before each cross-block use.
+ */
+static bool
+rematerialize_uniform_exprs(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (!is_cheap_uniform_tree(&alu->def, 0))
+            continue;
+         nir_foreach_use_safe(src, &alu->def) {
+            if (nir_src_is_if(src))
+               continue;
+            nir_instr *user = nir_src_use_instr(src);
+            if (user->type == nir_instr_type_phi || user->block == instr->block)
+               continue;
+            nir_def *repl = clone_uniform_tree(nir, &alu->def, user);
+            nir_src_rewrite(src, repl);
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/*
  * A fragment shader reads its buffers from the common store, as uniform
  * operands with a fixed index: a load at a computed offset becomes a chain of
  * selects over the offsets it can have (GL's uniform arrays indexed in a loop)
  */
+
+static nir_loop *
+sink_innermost_loop(nir_cf_node *node)
+{
+   for (node = node->parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (nir_loop_has_back_edge(loop))
+            return loop;
+      }
+   }
+   return NULL;
+}
+
+static bool
+sink_loop_contains(nir_loop *loop, nir_block *block)
+{
+   nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   return block->index > before->index && block->index < after->index;
+}
+
+/*
+ * The block where @use reads its value: a phi source is read at the end of its
+ * predecessor, not in the phi's block (nir_src_get_block() gives the latter; a def
+ * moved there would follow the phi that reads it)
+ */
+static nir_block *
+sink_use_block(nir_src *use)
+{
+   if (!nir_src_is_if(use) && nir_src_use_instr(use)->type == nir_instr_type_phi)
+      return container_of(use, nir_phi_src, src)->pred;
+   return nir_src_get_block(use);
+}
+
+static nir_block *
+sink_preferred_block(nir_def *def, bool allow_into_loop)
+{
+   nir_block *def_block = nir_def_block(def);
+   nir_block *lca = NULL;
+
+   nir_foreach_use_including_if(use, def)
+      lca = nir_dominance_lca(lca, sink_use_block(use));
+   if (!lca || lca == def_block || !nir_block_dominates(def_block, lca))
+      return NULL;
+
+   nir_loop *def_loop = sink_innermost_loop(&def_block->cf_node);
+   for (nir_block *cur = lca; cur && cur != def_block->imm_dom; cur = cur->imm_dom) {
+      if (def_loop && !sink_loop_contains(def_loop, lca)) {
+         lca = cur;
+         continue;
+      }
+      if (!allow_into_loop) {
+         nir_cf_node *next = nir_cf_node_next(&cur->cf_node);
+         if (next && next->type == nir_cf_node_loop) {
+            nir_loop *fl = nir_cf_node_as_loop(next);
+            if (nir_loop_has_back_edge(fl) && sink_loop_contains(fl, lca)) {
+               lca = cur;
+               continue;
+            }
+         }
+      }
+      if (cur == def_block)
+         break;
+   }
+   return lca == def_block ? NULL : lca;
+}
+
+static bool
+is_sink_cheap_alu(nir_instr *instr)
+{
+   if (!nir_instr_def(instr))
+      return false;
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_fdiv:
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_flog2:
+   case nir_op_fexp2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+   case nir_op_fpow:
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
+is_sink_pure_instr(nir_instr *instr)
+{
+   if (!nir_instr_def(instr))
+      return false;
+   if (instr->type == nir_instr_type_alu ||
+       instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_get_ssbo_size:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_load_vulkan_descriptor:
+         return true;
+      case nir_intrinsic_load_ssbo:
+         return nir_intrinsic_can_reorder(intr);
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
+static bool
+is_sink_zero_reg(nir_def *def)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+      return op == nir_intrinsic_vulkan_resource_index ||
+             op == nir_intrinsic_load_vulkan_descriptor;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov || alu->op == nir_op_vec2) {
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+            if (!is_sink_zero_reg(alu->src[i].src.ssa))
+               return false;
+         return true;
+      }
+   }
+   return false;
+}
+
+struct sink_tree_state {
+   nir_instr *tree[32];
+   unsigned ntree;
+   nir_block *target;
+   nir_loop *def_loop;
+   bool alu_only;
+   bool added;
+};
+
+static bool
+in_sink_tree(const struct sink_tree_state *st, nir_instr *instr)
+{
+   for (unsigned i = 0; i < st->ntree; i++)
+      if (st->tree[i] == instr)
+         return true;
+   return false;
+}
+
+static bool
+collect_tree_src(nir_src *src, void *data)
+{
+   struct sink_tree_state *st = data;
+   nir_instr *p = nir_def_instr(src->ssa);
+
+   if (in_sink_tree(st, p) || st->ntree >= ARRAY_SIZE(st->tree) ||
+       !(st->alu_only ? is_sink_cheap_alu(p) : is_sink_pure_instr(p)))
+      return true;
+   if (!nir_block_dominates(p->block, st->target) ||
+       sink_innermost_loop(&p->block->cf_node) != st->def_loop)
+      return true;
+   nir_foreach_use_including_if(u, src->ssa) {
+      if (nir_src_is_if(u) || !in_sink_tree(st, nir_src_use_instr(u)))
+         return true;
+   }
+   st->tree[st->ntree++] = p;
+   st->added = true;
+   return true;
+}
+
+struct sink_ext_state {
+   const struct sink_tree_state *st;
+   nir_def *ext[64];
+   unsigned next;
+   bool overflow;
+};
+
+static bool
+collect_ext_src(nir_src *src, void *data)
+{
+   struct sink_ext_state *es = data;
+   nir_def *d = src->ssa;
+
+   if (in_sink_tree(es->st, nir_def_instr(d)) || is_sink_zero_reg(d))
+      return true;
+   for (unsigned i = 0; i < es->next; i++)
+      if (es->ext[i] == d)
+         return true;
+   if (es->next >= ARRAY_SIZE(es->ext)) {
+      es->overflow = true;
+      return false;
+   }
+   es->ext[es->next++] = d;
+   return true;
+}
+
+/*
+ * Sink closed pure expression trees (multi-source ALU + reorderable readonly
+ * SSBO/UBO loads) across control flow to the LCA of their uses whenever all
+ * external inputs are already live at or after the target block (strictly
+ * reducing live registers by 1 across the intervening blocks).
+ */
+/*
+ * Reassociate same-block 32-bit exact associative+commutative integer trees
+ * (ior, iand, ixor, iadd) in ascending leaf definition order so chains such as
+ * Tint's countTrailingZeros (b16 | (b8 | (b4 | (b2 | b1)))) accumulate eagerly
+ * in 1 register instead of keeping every partial result live until the end.
+ */
+static bool
+is_reassoc_int_op(nir_op op)
+{
+   return op == nir_op_ior || op == nir_op_iand ||
+          op == nir_op_ixor || op == nir_op_iadd;
+}
+
+static bool
+collect_int_chain(nir_block *block, nir_op op, nir_scalar s,
+                  nir_scalar *leaves, unsigned *nleaves, unsigned max_leaves)
+{
+   if (nir_scalar_is_alu(s) && !nir_scalar_is_const(s)) {
+      nir_alu_instr *a = nir_def_as_alu(s.def);
+
+      if (a->op == op && a->instr.block == block &&
+          a->def.num_components == 1 && a->def.bit_size == 32 &&
+          list_is_singular(&a->def.uses) &&
+          !nir_src_is_if(list_first_entry(&a->def.uses, nir_src, use_link))) {
+         nir_scalar s0 = nir_get_scalar(a->src[0].src.ssa, a->src[0].swizzle[0]);
+         nir_scalar s1 = nir_get_scalar(a->src[1].src.ssa, a->src[1].swizzle[0]);
+
+         return collect_int_chain(block, op, s0, leaves, nleaves, max_leaves) &&
+                collect_int_chain(block, op, s1, leaves, nleaves, max_leaves);
+      }
+   }
+   if (*nleaves >= max_leaves)
+      return false;
+   leaves[(*nleaves)++] = s;
+   return true;
+}
+
+static nir_cursor
+cursor_after_skip_phis(nir_instr *after)
+{
+   while (nir_instr_next(after) && nir_instr_next(after)->type == nir_instr_type_phi)
+      after = nir_instr_next(after);
+   return nir_after_instr(after);
+}
+
+static bool
+reassociate_int_chains(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+
+   if (!impl)
+      return false;
+   nir_index_instrs(impl);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block)
+         instr->pass_flags = 0;
+
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->pass_flags || instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *root = nir_instr_as_alu(instr);
+
+         if (!is_reassoc_int_op(root->op) ||
+             root->def.num_components != 1 || root->def.bit_size != 32)
+            continue;
+         /* Only process the topmost node of a same-op tree in this block. */
+         if (list_is_singular(&root->def.uses)) {
+            nir_src *u = list_first_entry(&root->def.uses, nir_src, use_link);
+            nir_instr *ui = nir_src_is_if(u) ? NULL : nir_src_use_instr(u);
+
+            if (ui) {
+
+            if (ui->block == block && ui->type == nir_instr_type_alu) {
+               nir_alu_instr *ua = nir_instr_as_alu(ui);
+
+               if (ua->op == root->op && ua->def.num_components == 1 && ua->def.bit_size == 32)
+                  continue;
+            }
+            }
+         }
+
+         nir_scalar leaves[32];
+         unsigned nleaves = 0;
+         nir_scalar s0 = nir_get_scalar(root->src[0].src.ssa, root->src[0].swizzle[0]);
+         nir_scalar s1 = nir_get_scalar(root->src[1].src.ssa, root->src[1].swizzle[0]);
+
+         if (!collect_int_chain(block, root->op, s0, leaves, &nleaves, 32) ||
+             !collect_int_chain(block, root->op, s1, leaves, &nleaves, 32) ||
+             nleaves < 3)
+            continue;
+
+         int pos[32];
+         unsigned in_block = 0;
+         nir_instr *first_in_block = NULL;
+
+         for (unsigned i = 0; i < nleaves; i++) {
+            if (nir_scalar_is_const(leaves[i])) {
+               pos[i] = INT_MAX;
+            } else if (nir_def_instr(leaves[i].def)->block != block) {
+               pos[i] = -1;
+            } else {
+               pos[i] = (int)nir_def_instr(leaves[i].def)->index;
+               in_block++;
+            }
+         }
+         if (in_block < 2)
+            continue;
+
+         /* Stable insertion sort by definition position ascending. */
+         for (unsigned i = 1; i < nleaves; i++) {
+            nir_scalar ls = leaves[i];
+            int lp = pos[i];
+            unsigned j = i;
+
+            while (j > 0 && pos[j - 1] > lp) {
+               leaves[j] = leaves[j - 1];
+               pos[j] = pos[j - 1];
+               j--;
+            }
+            leaves[j] = ls;
+            pos[j] = lp;
+         }
+         int first_in_block_pos = -1;
+         for (unsigned i = 0; i < nleaves; i++) {
+            if (pos[i] >= 0 && pos[i] < INT_MAX) {
+               first_in_block = nir_def_instr(leaves[i].def);
+               first_in_block_pos = pos[i];
+               break;
+            }
+         }
+         if (!first_in_block)
+            continue;
+
+         nir_builder b = nir_builder_create(impl);
+         nir_instr *anchor = (pos[0] >= 0 && pos[0] < INT_MAX) ? nir_def_instr(leaves[0].def) : NULL;
+         int anchor_pos = (pos[0] >= 0 && pos[0] < INT_MAX) ? pos[0] : -1;
+         nir_scalar acc_s = leaves[0];
+
+         for (unsigned i = 1; i < nleaves; i++) {
+            if (pos[i] >= 0 && pos[i] < INT_MAX && pos[i] > anchor_pos) {
+               anchor = nir_def_instr(leaves[i].def);
+               anchor_pos = pos[i];
+            } else if (!anchor) {
+               anchor = first_in_block;
+               anchor_pos = first_in_block_pos;
+            }
+            /*
+             * After a phi leaf: past every phi of the block. Raise anchor_pos to the
+             * last of them so that a later phi leaf never moves the anchor back to
+             * before the ops already inserted there (res2 ahead of res1)
+             */
+            if (anchor->type == nir_instr_type_phi) {
+               nir_instr *last_phi = anchor;
+               while (nir_instr_next(last_phi) &&
+                      nir_instr_next(last_phi)->type == nir_instr_type_phi)
+                  last_phi = nir_instr_next(last_phi);
+               anchor_pos = MAX2(anchor_pos, (int)last_phi->index);
+            }
+            b.cursor = cursor_after_skip_phis(anchor);
+            nir_def *a0 = nir_scalar_is_const(acc_s)
+               ? nir_imm_int(&b, nir_scalar_as_uint(acc_s))
+               : ((acc_s.def->num_components == 1) ? acc_s.def : nir_channel(&b, acc_s.def, acc_s.comp));
+            nir_def *a1 = nir_scalar_is_const(leaves[i])
+               ? nir_imm_int(&b, nir_scalar_as_uint(leaves[i]))
+               : ((leaves[i].def->num_components == 1) ? leaves[i].def : nir_channel(&b, leaves[i].def, leaves[i].comp));
+            nir_def *res = nir_build_alu2(&b, root->op, a0, a1);
+
+            nir_def_instr(res)->pass_flags = 1;
+            if (a0 != acc_s.def)
+               nir_def_instr(a0)->pass_flags = 1;
+            if (a1 != leaves[i].def)
+               nir_def_instr(a1)->pass_flags = 1;
+            anchor = nir_def_instr(res);
+            acc_s = nir_get_scalar(res, 0);
+         }
+         nir_def_replace(&root->def, acc_s.def);
+         /*
+          * The new ops have index 0: number the block again, or a later chain here
+          * reading this one's result would sort it first and insert before it
+          */
+         unsigned idx = 0;
+         nir_foreach_instr(it, block)
+            it->index = idx++;
+         progress = true;
+      }
+   }
+   if (progress) {
+      nir_progress(true, impl, nir_metadata_control_flow);
+      nir_opt_dce(nir);
+   }
+   return progress;
+}
+
+static bool
+sink_pure_trees(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool any_progress = false;
+
+   if (!impl)
+      return false;
+
+   for (unsigned iter = 0; iter < 6; iter++) {
+      bool progress = false;
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance |
+                                 nir_metadata_dominance_lca);
+      nir_index_instrs(impl);
+
+      bool moved_any;
+      do {
+         moved_any = false;
+         nir_foreach_block_reverse(block, impl) {
+            nir_foreach_instr_reverse_safe(instr, block) {
+               if (!is_sink_pure_instr(instr))
+                  continue;
+               nir_def *def = nir_instr_def(instr);
+               if (is_sink_zero_reg(def))
+                  continue;
+               bool into_loop = false;
+               nir_block *target = sink_preferred_block(def, false);
+               if (!target && is_sink_cheap_alu(instr)) {
+                  target = sink_preferred_block(def, true);
+                  into_loop = target != NULL;
+               }
+               if (!target)
+                  continue;
+
+               struct sink_tree_state st = {
+                  .tree = { instr },
+                  .ntree = 1,
+                  .target = target,
+                  .def_loop = sink_innermost_loop(&block->cf_node),
+                  .alu_only = into_loop,
+               };
+               do {
+                  st.added = false;
+                  for (unsigned i = 0; i < st.ntree; i++)
+                     nir_foreach_src(st.tree[i], collect_tree_src, &st);
+               } while (st.added);
+
+               if (into_loop) {
+                  unsigned nalu = 0;
+                  for (unsigned i = 0; i < st.ntree; i++)
+                     if (st.tree[i]->type == nir_instr_type_alu)
+                        nalu++;
+                  if (nalu > 4)
+                     continue;
+               }
+
+               struct sink_ext_state es = { .st = &st };
+               for (unsigned i = 0; i < st.ntree && !es.overflow; i++)
+                  nir_foreach_src(st.tree[i], collect_ext_src, &es);
+               if (es.overflow)
+                  continue;
+
+               nir_loop *target_loop = sink_innermost_loop(&target->cf_node);
+               unsigned new_live = 0;
+               for (unsigned i = 0; i < es.next; i++) {
+                  bool already_live = false;
+                  nir_block *ext_block = nir_def_block(es.ext[i]);
+                  nir_foreach_use_including_if(u, es.ext[i]) {
+                     if (!nir_src_is_if(u) && in_sink_tree(&st, nir_src_use_instr(u)))
+                        continue;
+                     nir_block *ub = sink_use_block(u);
+                     if (ub->index >= target->index) {
+                        already_live = true;
+                        break;
+                     }
+                     for (nir_loop *lp = target_loop; lp;
+                          lp = sink_innermost_loop(&lp->cf_node)) {
+                        if (!sink_loop_contains(lp, ext_block) &&
+                            sink_loop_contains(lp, ub)) {
+                           already_live = true;
+                           break;
+                        }
+                     }
+                     if (already_live)
+                        break;
+                  }
+                  if (!already_live)
+                     new_live++;
+               }
+               if (new_live > 0)
+                  continue;
+
+               /* Sort tree in ascending (block->index, instr->index) order */
+               for (unsigned i = 1; i < st.ntree; i++) {
+                  nir_instr *key_i = st.tree[i];
+                  unsigned j = i;
+                  while (j > 0 &&
+                         (st.tree[j - 1]->block->index > key_i->block->index ||
+                          (st.tree[j - 1]->block->index == key_i->block->index &&
+                           st.tree[j - 1]->index > key_i->index))) {
+                     st.tree[j] = st.tree[j - 1];
+                     j--;
+                  }
+                  st.tree[j] = key_i;
+               }
+
+               nir_cursor cur = nir_after_phis(target);
+               for (unsigned i = 0; i < st.ntree; i++) {
+                  nir_instr_remove(st.tree[i]);
+                  nir_instr_insert(cur, st.tree[i]);
+                  cur = nir_after_instr(st.tree[i]);
+               }
+               progress = any_progress = true;
+               if (st.ntree > 1) {
+                  moved_any = true;
+                  break;
+               }
+            }
+            if (moved_any)
+               break;
+         }
+         if (moved_any)
+            nir_index_instrs(impl);
+      } while (moved_any);
+
+      if (!progress)
+         break;
+   }
+
+   return nir_progress(any_progress, impl, nir_metadata_control_flow);
+}
+
 static bool
 lower_dynamic_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -6197,19 +6970,30 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    NIR_PASS(_, nir, nir_lower_bool_to_int32);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
+   if (pressure)
+      NIR_PASS(_, nir, mark_readonly_ssbos_reorderable);
    NIR_PASS(_, nir, rematerialize_loads, repeat_loads);
+   if (pressure && repeat_loads) {
+      NIR_PASS(_, nir, rematerialize_uniform_exprs);
+      NIR_PASS(_, nir, rematerialize_const_alu);
+   }
    NIR_PASS(_, nir, nir_opt_dce);
    /* Under register pressure, sink across control flow (if/else) into the
     * lowest common dominator of uses so values do not stay live across large
     * conditional blocks. */
-   if (pressure && !g9p_no_schedule)
+   if (pressure)
       NIR_PASS(_, nir, nir_opt_sink, nir_move_const_undef | nir_move_copies |
                nir_move_comparisons | nir_move_alu | nir_move_load_ubo |
                nir_move_load_ssbo);
+   if (pressure) {
+      NIR_PASS(_, nir, sink_pure_trees);
+      NIR_PASS(_, nir, reassociate_int_chains);
+   }
    /* values computed early for late uses: compute them right before */
-   if (!g9p_no_schedule)
+   if (!g9p_no_schedule || pressure)
       NIR_PASS(_, nir, nir_opt_move, nir_move_alu | nir_move_const_undef |
                nir_move_comparisons | nir_move_copies | nir_move_load_ubo |
+               (pressure ? nir_move_load_ssbo : 0) |
                /*
                 * vertex attribute loads stay together, so that one wait covers them
                 * (flush_loads()); G9P_MOVE_INPUTS: next to their uses as before
@@ -6218,15 +7002,18 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    if (ctx.flush_outputs && stage == MESA_SHADER_VERTEX &&
        !(nir->xfb_info && nir->xfb_info->buffers_written)) {
       /* G9P_OLD_VS_ORDER: outputs and values in the order before (A/B tests) */
-      const bool reorder = !g9p_no_schedule && !getenv("G9P_OLD_VS_ORDER");
+      const bool reorder = (!g9p_no_schedule || pressure) && !getenv("G9P_OLD_VS_ORDER");
 
       if (reorder)
          NIR_PASS(_, nir, hoist_outputs_across_cf);
       NIR_PASS(_, nir, hoist_vertex_outputs);
       if (reorder)
-         NIR_PASS(_, nir, sink_vertex_values, g9p_move_inputs);
+         NIR_PASS(_, nir, sink_vertex_values, g9p_move_inputs, pressure);
    }
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+   if (ctx.flush_outputs && stage == MESA_SHADER_VERTEX &&
+       !(nir->xfb_info && nir->xfb_info->buffers_written))
+      NIR_PASS(_, nir, lower_output_decl_regs);
    NIR_PASS(_, nir, wrap_loop_breaks);
    /*
     * a shader that ran out of registers: order by register pressure. Not one that
@@ -6234,7 +7021,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
     * program order, and the scheduler kept them live for late outputs.
     */
    if (repeat_loads && !g9p_no_schedule && !(nir->xfb_info && nir->xfb_info->buffers_written)) {
-      const nir_schedule_options sched = { .threshold = 16, .fallback = true };
+      const nir_schedule_options sched = { .threshold = pressure ? 1 : 16, .fallback = true };
 
       nir_schedule(nir, &sched);
    }
@@ -6295,6 +7082,33 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    ctx.ip = 0;
    ctx.loop_index = 0;
    walk_liveness(&ctx, &impl->body, true);
+   if (stage == MESA_SHADER_VERTEX) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_vertex_id &&
+                intr->intrinsic != nir_intrinsic_load_instance_id)
+               continue;
+            /*
+             * r0/r1 stay pinned to the end of every loop the value is live in, as for
+             * load_input in walk_liveness(): unpinned mid-loop on the first iteration,
+             * they could be overwritten before the next one reads them. walk_liveness()
+             * numbers from 1 (ctx->ip++ before each instruction), so 0 means unused.
+             */
+            unsigned end = MAX2(ctx.def_ip[intr->def.index], ctx.last_use[key(&intr->def, 0)]);
+            for (unsigned l = 0; l < ctx.num_loops; l++)
+               if (ctx.loops[l].start <= end && end <= ctx.loops[l].end)
+                  end = MAX2(end, ctx.loops[l].end);
+            assert(end > 0);
+            if (intr->intrinsic == nir_intrinsic_load_vertex_id)
+               ctx.vertex_id_last_use = MAX2(ctx.vertex_id_last_use, end);
+            else
+               ctx.instance_id_last_use = MAX2(ctx.instance_id_last_use, end);
+         }
+      }
+   }
 
    /* every stage: values live to a loop's end are released there (emit_loop()) */
    ctx.released = rzalloc_array(mem_ctx, uint8_t, ctx.num_keys);
@@ -6444,8 +7258,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       if (generate(&ctx, impl, ctx.reserve_st_low ? 15 : out->a9 ? VALUE_REGS(&ctx) : G9P_NUM_REGS))
          break;
       if (ctx.oom && stage == MESA_SHADER_VERTEX &&
+          (ctx.oom_low || g9p_no_homes) &&
           (ctx.reserve_low < 2 || ctx.reserve_low == G9P_RESERVE_LOW_PAIR)) {
-         ctx.reserve_low = ctx.reserve_low == G9P_RESERVE_LOW_PAIR ? 1 : ctx.reserve_low + 1;
+         if (ctx.pressure && ctx.reserve_low == 0)
+            ctx.reserve_low = G9P_RESERVE_LOW_PAIR;
+         else
+            ctx.reserve_low = ctx.reserve_low == G9P_RESERVE_LOW_PAIR ? 1 : ctx.reserve_low + 1;
          ctx.reserve_st_low = true;
          continue;
       }
@@ -6469,7 +7287,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          g9p_fail(out, "out of registers at instruction %u (parking does not help)", ctx.oom_ip);
          return backend_failure(out, &ctx);
       }
-      for (unsigned batch = 0; batch < (ctx.pressure ? 4 : 1); batch++) {
+      for (unsigned batch = 0; batch < (ctx.pressure && stage != MESA_SHADER_VERTEX ? 4 : 1); batch++) {
          best = 0;
          victim = -1;
          victim_decl = false;
@@ -6565,7 +7383,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                   home = 32 + h;
             }
             if (home < 0 && stage != MESA_SHADER_COMPUTE && !out->a9 &&
-                recolors < 4 && debug_get_bool_option("G9P_RECOLOR_GRAPHICS_HOMES", true)) {
+                recolors < (stage == MESA_SHADER_VERTEX ? 16 : 4) &&
+                debug_get_bool_option("G9P_RECOLOR_GRAPHICS_HOMES", true)) {
                home = recolor_graphics_homes(&ctx, homed, num_homed,
                                              (struct g9p_home_range){ start, end, victim, -1 },
                                              max_homes);
@@ -7139,6 +7958,28 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
     * their uses; the one in fewer registers, together on a tie (the aquarium's fish shader:
     * 32 registers moved, 59 together; others the other way round)
     */
+   /*
+    * One scalar attribute component or none (SSBO-driven meshes): moving them changes
+    * nothing, compile once. Counted in components: before scalarization a vec4
+    * load_input is four registers, which moving can still spread out.
+    */
+   unsigned num_input_comps = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input)
+               num_input_comps += nir_instr_as_intrinsic(instr)->num_components;
+         }
+      }
+   }
+   if (!getenv("G9P_MOVE_INPUTS") && num_input_comps <= 1) {
+      const bool saved_move_inputs = g9p_move_inputs;
+      g9p_move_inputs = false;
+      const bool ok = g9p_compile_vertex_attempts(nir, attribs, point_size, out, mem_ctx);
+      g9p_move_inputs = saved_move_inputs;
+      return ok;
+   }
    if (!getenv("G9P_MOVE_INPUTS")) {
       nir_shader *moved = nir_shader_clone(mem_ctx, nir);
       struct g9p_shader together_out = *out;
