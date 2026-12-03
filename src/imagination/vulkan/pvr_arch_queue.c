@@ -769,6 +769,20 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       PVR_PER_ARCH(g9p_patch_dispatches)(device, sub_cmd);
    }
 
+   /* G9P_WAITDEPS (debug): time a compute job's dependencies apart from the job */
+   if (getenv("G9P_WAITDEPS")) {
+      const int64_t tw = os_time_get_nano();
+      struct vk_sync *w = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+      if (w)
+         vk_sync_wait(&device->vk, w, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      const int64_t tw1 = os_time_get_nano();
+      for (unsigned i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++)
+         if (queue->last_job_signal_sync[i])
+            vk_sync_wait(&device->vk, queue->last_job_signal_sync[i], 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      fprintf(stderr, "g9p: compute deps %" PRId64 " us, then last jobs %" PRId64 " us\n",
+              (tw1 - tw) / 1000, (os_time_get_nano() - tw1) / 1000);
+   }
+
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,
       sub_cmd,
@@ -799,9 +813,12 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
     */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
        !getenv("G9P_NO_COMPUTE_SYNC")) {
+      const int64_t tw = os_time_get_nano();
       VkResult wait_res = vk_sync_wait(&device->vk, sync, 0,
                                        VK_SYNC_WAIT_COMPLETE,
                                        os_time_get_absolute_timeout(5000000000ull));
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g9p: wait compute %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
       if (wait_res != VK_SUCCESS)
          fprintf(stderr, "g9p: compute job timed out (%d)\n", wait_res);
       else if (getenv("G9P_SYNC"))

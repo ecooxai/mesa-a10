@@ -89,6 +89,7 @@ dumping(void)
 struct g9p_draw_env {
    bool vs_full_instances; /* G9P_VS_FULL_INSTANCES set, G9P_VS_OLD_INSTANCES not */
    bool has_vs_maxinst;    /* G9P_VS_MAXINST */
+   bool vs_min4;           /* G9P_VS_MIN4 */
    unsigned vs_maxinst;
    bool vs_reglog;         /* G9P_VS_REGLOG */
    bool has_vs_dma_units;  /* G9P_VS_DMA_UNITS */
@@ -109,6 +110,7 @@ g9p_draw_env_init(void)
 
    e->vs_full_instances = getenv("G9P_VS_FULL_INSTANCES") && !getenv("G9P_VS_OLD_INSTANCES");
    e->has_vs_maxinst = getenv("G9P_VS_MAXINST") != NULL;
+   e->vs_min4 = getenv("G9P_VS_MIN4") != NULL;
    e->vs_maxinst = e->has_vs_maxinst ? (unsigned)atoi(getenv("G9P_VS_MAXINST")) : 0;
    e->vs_reglog = getenv("G9P_VS_REGLOG") != NULL;
    e->has_vs_dma_units = getenv("G9P_VS_DMA_UNITS") != NULL;
@@ -2849,6 +2851,12 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
 
       if (job->g9p_draws.num_draws < ARRAY_SIZE(job->g9p_draws.pipelines))
          job->g9p_draws.pipelines[job->g9p_draws.num_draws] = state->id;
+      /* G9P_DRAWLOG (debug): each draw's pipeline and counts */
+      if (unlikely(getenv("G9P_DRAWLOG")))
+         fprintf(stderr, "g9p: draw pipeline %u %s count %u instances %u%s topo %d tiles %u,%u-%u,%u\n",
+                 state->id, draw->indexed ? "indexed" : "linear", draw->count, draw->instances,
+                 draw->indirect ? " indirect" : "", (int)cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology,
+                 dp.region[0], dp.region[1], dp.region[2], dp.region[3]);
       if (!job->g9p_draws.num_draws) {
          job->g9p_draws.render_area = info->render_area;
          memcpy(t, dp.region, sizeof(dp.region));
@@ -2987,7 +2995,16 @@ vs_max_instances(unsigned regs, bool xfb)
     * At least 4: vertex shaders of 68 to 124 registers (2 here) drew wrong values or hung
     * the geometry job, and passed with 4 (dEQP indexing with homes, 2026-11-08)
     */
-   const unsigned fit = MIN2(MAX2(256 / allocated, 4), 32);
+   /*
+    * At least 8 for shaders of 34 to 64 registers (up to 512 register-instances,
+    * beyond the bound above): comet-night-7's 61-register vertex shader (clustered
+    * lights, 78 indirect draws a frame) took 214-234 ms of geometry a render with 4
+    * and 114 ms with 8 (336 renders), and ran 5 browser runs and a 134 s soak with 8
+    * without a hang (2026-12-03). The recorded stalls above were 32 instances or odd
+    * counts. G9P_VS_MIN4=1 restores the plain 256 bound.
+    */
+   const unsigned floor_n = allocated <= 64 && !g9p_env()->vs_min4 ? 8 : 4;
+   const unsigned fit = MIN2(MAX2(256 / allocated, floor_n), 32);
    /*
     * Full tasks (32 instances, field 0) for vertex shaders of up to 64
     * registers are opt in (G9P_VS_FULL_INSTANCES=1). They broke the
