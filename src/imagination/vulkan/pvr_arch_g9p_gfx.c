@@ -51,6 +51,7 @@
 #include "pvr_image.h"
 #include "pvr_job_render.h"
 #include "pvr_pass.h"
+#include "pvr_g9p_cache.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_descriptor_set.h"
@@ -1022,11 +1023,48 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    if (capture && getenv("G9P_CAPTURE_PRE"))
       g9p_capture_failure(capture, &args);
 
-   if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
+   /* the disk cache (pvr_g9p_cache.c): args fully zeroed for a stable key */
+   struct g9p_capture_args key_args;
+   cache_key key;
+
+   memset(&key_args, 0, sizeof(key_args));
+   key_args.stage = args.stage;
+   key_args.frag_coord_slot = args.frag_coord_slot;
+   key_args.point_coord = args.point_coord;
+   key_args.point_size = args.point_size;
+   key_args.has_blend = args.has_blend;
+   key_args.has_coverage = args.has_coverage;
+   if (attribs)
+      memcpy(key_args.attribs, attribs, sizeof(key_args.attribs));
+   if (blend)
+      memcpy(&key_args.blend, blend, sizeof(key_args.blend));
+   if (coverage)
+      memcpy(&key_args.coverage, coverage, sizeof(key_args.coverage));
+   if (targets)
+      memcpy(key_args.targets, targets, sizeof(key_args.targets));
+   struct disk_cache *dcache = device->pdevice->vk.disk_cache;
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, &key_args, key);
+   const int cached = keyed ? g9p_cache_get(dcache, key, out, mem_ctx) : 0;
+
+   if (cached)
+      ok = cached > 0;
+   else if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
                               mem_ctx);
    else
       ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, out, mem_ctx);
+   if (keyed && !cached) {
+      if (ok)
+         g9p_cache_put(dcache, key, out);
+      else
+         g9p_cache_put_refusal(dcache, key);
+   }
+   if (getenv("G9P_CACHELOG"))
+      fprintf(stderr, "g9p: cache %s %s %" PRId64 " us key %02x%02x%02x%02x\n",
+              stage->stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "fs",
+              cached > 0 ? "hit" : cached < 0 ? "hit-refused" : keyed ? "miss" : "off",
+              (os_time_get_nano() - t0) / 1000,
+              key[0], key[1], key[2], key[3]);
    g9p_pipelog_us[stage->stage == VK_SHADER_STAGE_VERTEX_BIT] = (os_time_get_nano() - t0) / 1000;
    /* G9P_CAPTURE_REGS=N: also the shaders that compiled to N registers or more */
    if (ok && capture && getenv("G9P_CAPTURE_REGS") &&

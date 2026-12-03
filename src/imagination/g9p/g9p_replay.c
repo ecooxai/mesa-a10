@@ -12,6 +12,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
+#include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "g9p_compile.h"
 
@@ -63,7 +64,8 @@ replay(const char *path)
       }
       printf("%s: %s", path, ok ? "ok" : "REFUSED");
       if (ok)
-         printf(", %u bytes, %u registers", out.code_size, out.num_regs);
+         printf(", %u bytes, %u registers, code %08x", out.code_size, out.num_regs,
+                _mesa_hash_data(out.code, out.code_size));
       printf("\n");
       /* G9P_REPLAY_ARGS: the pipeline state the capture carries and what the shader uses */
       if (getenv("G9P_REPLAY_ARGS") && args.stage == MESA_SHADER_FRAGMENT) {

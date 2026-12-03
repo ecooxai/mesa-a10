@@ -137,6 +137,8 @@ struct pvr_g9p_compute_state {
    unsigned shared_size;
    /* G9P_SKIP=HASH[,HASH..] (diagnosis): its dispatches are dropped */
    bool g9p_skip;
+   /* G9P_PIPELOG: the shader hash, named by "compute job timed out" */
+   uint32_t g9p_hash;
 };
 
 /* Apple G9P (has_apple_g9p): a graphics pipeline's programs (pvr_arch_g9p_gfx.c) */

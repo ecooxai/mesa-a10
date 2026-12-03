@@ -322,6 +322,12 @@ struct g9p_ctx {
    /* The decl_reg defs */
    nir_def **decls;
    unsigned num_decls;
+   /* Decls by reg_first, in decl order: those starting at ip are
+    * decl_starts[decl_start_at[ip]..decl_start_at[ip + 1]) for ip <= decl_start_max */
+   unsigned *decl_start_at, *decl_starts, decl_start_max;
+   /* The defs by SSA index, built before emission (evict_low()) */
+   nir_def **def_by_index;
+   unsigned num_def_by_index;
    bool pressure;
    /* Keys grouped by last use, and ownership released in this generation. */
    unsigned *dies_at, *dies_keys;
@@ -627,13 +633,18 @@ evict_low(struct g9p_ctx *ctx, unsigned lo, unsigned n)
       if (keys[r - lo] < 0)
          return false;
       /* the value's def: a source of the current instruction stays */
+      const unsigned def_index = (unsigned)keys[r - lo] / 4;
       nir_def *def = NULL;
-      nir_foreach_block(block, nir_cf_node_get_function(&ctx->cur_instr->block->cf_node)) {
-         nir_foreach_instr(instr, block) {
-            nir_def *d = nir_instr_def(instr);
+      if (ctx->def_by_index && def_index < ctx->num_def_by_index) {
+         def = ctx->def_by_index[def_index];
+      } else {
+         nir_foreach_block(block, nir_cf_node_get_function(&ctx->cur_instr->block->cf_node)) {
+            nir_foreach_instr(instr, block) {
+               nir_def *d = nir_instr_def(instr);
 
-            if (d && d->index == (unsigned)keys[r - lo] / 4)
-               def = d;
+               if (d && d->index == def_index)
+                  def = d;
+            }
          }
       }
       /*
@@ -4567,10 +4578,11 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
             if (ctx->c->error) return false;
             ctx->ip++;
             /* NIR registers whose live range starts here (a loop's start) */
-            for (unsigned d = 0; d < ctx->num_decls; d++) {
-               if (ctx->reg_first[ctx->decls[d]->index] == ctx->ip &&
-                   nir_reg(ctx, ctx->decls[d]) < 0)
-                  return false;
+            if (ctx->ip <= ctx->decl_start_max) {
+               for (unsigned i = ctx->decl_start_at[ctx->ip]; i < ctx->decl_start_at[ctx->ip + 1]; i++) {
+                  if (nir_reg(ctx, ctx->decls[ctx->decl_starts[i]]) < 0)
+                     return false;
+               }
             }
             ctx->cur_instr = instr;
             /*
@@ -4770,6 +4782,50 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
              nir_instr_as_intrinsic(instr)->intrinsic ==
                 nir_intrinsic_load_local_invocation_index)
             ctx->busy |= BITFIELD64_BIT(0);
+      }
+   }
+
+   /* bucket the decls by live range start for emit_cf_list() (reg_first is final here) */
+   ctx->decl_start_max = 0;
+   for (unsigned d = 0; d < ctx->num_decls; d++) {
+      const unsigned first = ctx->reg_first[ctx->decls[d]->index];
+      if (first != UINT_MAX)
+         ctx->decl_start_max = MAX2(ctx->decl_start_max, first);
+   }
+   ctx->decl_start_at = rzalloc_array(ctx->c, unsigned, ctx->decl_start_max + 2);
+   ctx->decl_starts = ralloc_array(ctx->c, unsigned, MAX2(ctx->num_decls, 1));
+   if (!ctx->decl_start_at || !ctx->decl_starts)
+      return g9p_fail(ctx->out, "allocation failure bucketing register live ranges");
+   for (unsigned d = 0; d < ctx->num_decls; d++) {
+      const unsigned first = ctx->reg_first[ctx->decls[d]->index];
+      if (first != UINT_MAX)
+         ctx->decl_start_at[first + 1]++;
+   }
+   for (unsigned i = 1; i <= ctx->decl_start_max + 1; i++)
+      ctx->decl_start_at[i] += ctx->decl_start_at[i - 1];
+   {
+      unsigned *fill = ralloc_array(ctx->c, unsigned, ctx->decl_start_max + 1);
+      if (!fill)
+         return g9p_fail(ctx->out, "allocation failure bucketing register live ranges");
+      memcpy(fill, ctx->decl_start_at, (ctx->decl_start_max + 1) * sizeof(unsigned));
+      for (unsigned d = 0; d < ctx->num_decls; d++) {
+         const unsigned first = ctx->reg_first[ctx->decls[d]->index];
+         if (first != UINT_MAX)
+            ctx->decl_starts[fill[first]++] = d;
+      }
+      ralloc_free(fill);
+   }
+
+   ctx->num_def_by_index = impl->ssa_alloc;
+   ctx->def_by_index = rzalloc_array(ctx->c, nir_def *, MAX2(impl->ssa_alloc, 1));
+   if (!ctx->def_by_index)
+      return g9p_fail(ctx->out, "allocation failure indexing defs");
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *d = nir_instr_def(instr);
+
+         if (d && d->index < impl->ssa_alloc)
+            ctx->def_by_index[d->index] = d;
       }
    }
 

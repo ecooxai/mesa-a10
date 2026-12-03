@@ -30,6 +30,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_free_list.h"
 #include "pvr_g9p.h"
+#include "pvr_g9p_cache.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 
@@ -218,7 +219,24 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
    if (getenv("G9P_PIPELOG"))
       fprintf(stderr, "g9p: compute start %p\n", (void *)state);
-   const bool compiled = g9p_compile_compute(nir, &shader, mem_ctx);
+   /* the disk cache (pvr_g9p_cache.c) */
+   struct disk_cache *dcache = device->pdevice->vk.disk_cache;
+   cache_key key;
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, key);
+   const int cached = keyed ? g9p_cache_get(dcache, key, &shader, mem_ctx) : 0;
+   const bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, mem_ctx);
+
+   if (keyed && !cached) {
+      if (compiled)
+         g9p_cache_put(dcache, key, &shader);
+      else
+         g9p_cache_put_refusal(dcache, key);
+   }
+   if (getenv("G9P_CACHELOG"))
+      fprintf(stderr, "g9p: cache cs %s %" PRId64 " us key %02x%02x%02x%02x\n",
+              cached > 0 ? "hit" : cached < 0 ? "hit-refused" : keyed ? "miss" : "off",
+              (os_time_get_nano() - g9p_t0) / 1000,
+              key[0], key[1], key[2], key[3]);
 
    if (getenv("G9P_PIPELOG"))
       fprintf(stderr, "g9p: compute %p compile %" PRId64 " us%s\n", (void *)state,
@@ -251,8 +269,9 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
       blob_init(&blob);
       nir_serialize(&blob, capture ? capture : nir, false);
+      state->g9p_hash = blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size);
       fprintf(stderr, "g9p: compute pipeline %p cs %08x%s regs %u buffers %u shared %u local %ux%ux%u\n",
-              (void *)state, blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size),
+              (void *)state, state->g9p_hash,
               capture ? "" : " (compiled nir)", shader.num_regs, shader.num_buffers,
               shader.shared_size, shader.local_size[0], shader.local_size[1], shader.local_size[2]);
       blob_finish(&blob);
@@ -509,6 +528,11 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          if (!sub_cmd->g9p_trace_dispatch_count)
             sub_cmd->g9p_trace_id = ordinal;
          sub_cmd->g9p_trace_dispatch_count++;
+         unsigned h = 0;
+         while (h < sub_cmd->g9p_trace_num_hashes && sub_cmd->g9p_trace_hashes[h] != state->g9p_hash)
+            h++;
+         if (h == sub_cmd->g9p_trace_num_hashes && h < ARRAY_SIZE(sub_cmd->g9p_trace_hashes))
+            sub_cmd->g9p_trace_hashes[sub_cmd->g9p_trace_num_hashes++] = state->g9p_hash;
          if (ordinal <= 32)
             fprintf(stderr,
                     "g9p: compute dispatch device %p pipeline %p groups %ux%ux%u "

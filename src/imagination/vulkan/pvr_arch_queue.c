@@ -819,9 +819,13 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
                                        os_time_get_absolute_timeout(5000000000ull));
       if (getenv("G9P_WAITLOG"))
          fprintf(stderr, "g9p: wait compute %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
-      if (wait_res != VK_SUCCESS)
-         fprintf(stderr, "g9p: compute job timed out (%d)\n", wait_res);
-      else if (getenv("G9P_SYNC"))
+      if (wait_res != VK_SUCCESS) {
+         fprintf(stderr, "g9p: compute job timed out (%d), %u dispatches, cs", wait_res,
+                 sub_cmd->g9p_trace_dispatch_count);
+         for (unsigned h = 0; h < sub_cmd->g9p_trace_num_hashes; h++)
+            fprintf(stderr, " %08x", sub_cmd->g9p_trace_hashes[h]);
+         fprintf(stderr, "\n");
+      } else if (getenv("G9P_SYNC"))
          fprintf(stderr, "g9p: compute job done\n");
    }
 
