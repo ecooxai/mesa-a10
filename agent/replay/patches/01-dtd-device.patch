@@ -1,0 +1,27 @@
+From e0eb2f94d4e3a497f256e2b4f58cc7c9a7969bb4 Mon Sep 17 00:00:00 2001
+From: ecoo <you@example.com>
+Date: Sat, 28 Nov 2026 00:43:08 -0800
+Subject: [PATCH] util: declare the supported driconf device attribute
+
+Restore the schema declaration from 28f7d0ae without replacing the current task handoff. Both runtime and static parsers already consume this selector.
+
+Generated-by: LLM
+---
+ src/util/driconf.dtd | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/util/driconf.dtd b/src/util/driconf.dtd
+index 64ab2522..d2447e14 100644
+--- a/src/util/driconf.dtd
++++ b/src/util/driconf.dtd
+@@ -1,6 +1,7 @@
+ <!ELEMENT driconf      (device+)>
+ <!ELEMENT device       (application | engine)*>
+ <!ATTLIST device       driver CDATA #IMPLIED
++                       device CDATA #IMPLIED
+                        device_name CDATA #IMPLIED
+                        device_version_regexp CDATA #IMPLIED>
+ <!ELEMENT application  (option | shader)+>
+-- 
+2.55.0
+

@@ -1,0 +1,28 @@
+From 3a64d88cf7aa87a3085058696e65487bcbd42b72 Mon Sep 17 00:00:00 2001
+From: ecoo <you@example.com>
+Date: Sat, 28 Nov 2026 03:57:52 -0800
+Subject: [PATCH] g9p: record actual direct fragment sampling in shader
+ metadata
+
+Keep the hardware triangle-merge constraint when emitted coordinates also have arithmetic uses.
+
+Generated-by: LLM
+---
+ src/imagination/g9p/g9p_compile.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/imagination/g9p/g9p_compile.c b/src/imagination/g9p/g9p_compile.c
+index edbb5f69..14310540 100644
+--- a/src/imagination/g9p/g9p_compile.c
++++ b/src/imagination/g9p/g9p_compile.c
+@@ -3547,6 +3547,7 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
+       } else {
+          g9p_sample_varying(ctx->c, dst, first, 2, tex_state_dword(ctx, slot),
+                             tex_sampler_dword(ctx, slot));
++         ctx->out->straight_samples = true;
+       }
+       /* the sample is its last five words */
+       extras_patch(ctx, ctx->c->n - 5, &extras);
+-- 
+2.55.0
+

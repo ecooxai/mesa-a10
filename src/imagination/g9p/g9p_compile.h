@@ -16,6 +16,7 @@
 #include "util/format/u_formats.h"
 
 #include "g9p_formats.h"
+#include "g9p_texture_binding.h"
 
 #include "g9p_a9.h"
 /*
@@ -26,6 +27,8 @@
 #define G9P_BINDING_ELEMENT_SHIFT 8
 /* On a slot's binding: the buffer's size (the descriptor's dword 2), not its address */
 #define G9P_BINDING_SIZE (1u << 30)
+/* On a fragment shader's slot: the buffer's address (2 dwords), for loads at offsets not known at compile time */
+#define G9P_BINDING_ADDR (1u << 29)
 #define G9P_MAX_BUFFERS 40 /* 16 vertex bindings x address and stride, 4 capture buffers, uniforms */
 #define G9P_MAX_ATTRIBS 16
 /*
@@ -33,7 +36,6 @@
  * the coefficient count (6 bits) two per vec4 with W
  */
 #define G9P_MAX_VARYINGS 30
-#define G9P_MAX_TEXTURES 16
 /*
  * Texture state in the common store (Apple's layout for n textures, metal-tt):
  * texture t's state (8 dwords) at dword 8t, its sampler (2 dwords) at 8n + 2t,
@@ -44,6 +46,11 @@
  * fragment code does).
  */
 #define G9P_VS_TEX_BASE (2 * G9P_MAX_BUFFERS)
+/* The compute count follows the last buffer pair. Texture states start on an
+ * eight-dword boundary after every possible pair and the count. This preserves
+ * the buffer/count ABI even when texture instructions precede the last SSBO.
+ */
+#define G9P_CS_TEX_BASE ((2u * G9P_MAX_BUFFERS + 8u) & ~7u)
 /*
  * Vertex shaders: the first dwords of each buffer they read at constant offsets, copied into
  * the common store per draw from g9p_vs_buf_base() (the buffers in slot order,
@@ -55,9 +62,22 @@
 #define G9P_VS_UNIFORM_LIMIT 256
 #define G9P_FS_BUF_DWORDS 512
 #define G9P_MAX_FS_RUNS 64
-/* The DMAs a fragment shader's textures take: three each, or one table for many */
-#define G9P_FS_TEXTURE_TABLE_FROM 9
-#define G9P_FS_TEXTURE_DMAS(n) ((n) >= G9P_FS_TEXTURE_TABLE_FROM ? 1u : 3u * (n))
+/*
+ * A DOUTD program's DMAs: its data (two address dwords and a control dword each) holds at
+ * most 128 dwords. 42 DMAs draw right, 43 hang the fragment job.
+ */
+#define G9P_PDS_MAX_DMAS 42
+/*
+ * A PDS task has 128 constant dwords. Each DMA uses a source address (two
+ * dwords) and a control word. A larger PDS data allocation does not enlarge
+ * the constant register bank: operands >= 128 address PDS temporaries.
+ * Keep textures in one descriptor table so many fragment buffer bindings do
+ * not exhaust the DOUT source registers. Buffer contents still DMA directly
+ * from their GPU addresses; no CPU readback or visibility change is needed.
+ */
+#define G9P_FS_MAX_DMAS (128u / 3u)
+#define G9P_FS_TEXTURE_TABLE_FROM 1
+#define G9P_FS_TEXTURE_DMAS(n) ((n) ? 1u : 0u)
 
 static inline unsigned
 g9p_tex_state(unsigned base, unsigned t)
@@ -146,7 +166,8 @@ struct g9p_vertex_attrib {
 };
 
 /* A colour attachment of the pipeline, as the fragment shader writes it */
-#define G9P_MAX_TARGETS 4
+#define G9P_MAX_HW_TARGETS 4
+#define G9P_MAX_TARGETS 8
 struct g9p_target {
    bool present;
    enum g9p_output output;
@@ -165,6 +186,8 @@ struct g9p_shader {
    /* USC code, a multiple of 64 bytes, ending with the end word */
    uint16_t *code;
    unsigned code_size;
+   /* fragment: max pixel output words referenced by tile reads / end_fragment */
+   unsigned output_words;
 
    /*
     * Storage buffers by common-store slot: buffer k's address is loaded
@@ -241,11 +264,7 @@ struct g9p_shader {
     * -1 for a combined one, whose sampler follows its image)
     */
    unsigned num_textures;
-   struct {
-      unsigned set, binding, index;
-      int sampler_set, sampler_binding;
-      unsigned sampler_index;
-   } textures[G9P_MAX_TEXTURES];
+   struct g9p_texture_binding textures[G9P_MAX_TEXTURES];
 };
 
 const struct spirv_to_nir_options *g9p_spirv_options(void);

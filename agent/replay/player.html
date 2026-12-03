@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local Big Buck Bunny playback measurement</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; background: #000; }
+  video { display: block; width: 100%; height: 100%; object-fit: contain; }
+</style>
+<video id="film" playsinline muted loop preload="auto"></video>
+<script>
+"use strict";
+const video = document.getElementById("film");
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const report = { phase: "ready", timeOriginMs: performance.timeOrigin,
+                 marks: [], samples: [], events: [] };
+let started = false;
+let lastFrame = null;
+let frameProbe = null;
+let observePause = false;
+
+function rememberFrame(frame) {
+  lastFrame = { presentedFrames: frame.presentedFrames, framePts: frame.mediaTime,
+                frameWidth: frame.width, frameHeight: frame.height,
+                frameSubmissionT: frame.presentationTime, frameObservedT: performance.now() };
+}
+// Sample during playback at 1 Hz. During pause, rearm on actual submissions only.
+function armFrameProbe() {
+  if (frameProbe !== null) return;
+  frameProbe = video.requestVideoFrameCallback((_, frame) => {
+    frameProbe = null;
+    rememberFrame(frame);
+    if (observePause) armFrameProbe();
+  });
+}
+function snapshot() {
+  const quality = video.getVideoPlaybackQuality();
+  const t = performance.now();
+  return {
+    t, epochMs: performance.timeOrigin + t, systemEpochMs: Date.now(),
+    phase: report.phase, currentTime: video.currentTime,
+    duration: Number.isFinite(video.duration) ? video.duration : null,
+    videoWidth: video.videoWidth, videoHeight: video.videoHeight,
+    visibility: document.visibilityState, documentFocused: document.hasFocus(),
+    paused: video.paused, seeking: video.seeking,
+    readyState: video.readyState, playbackRate: video.playbackRate,
+    webkitDecodedFrameCount: video.webkitDecodedFrameCount ?? null,
+    webkitDroppedFrameCount: video.webkitDroppedFrameCount ?? null,
+    totalVideoFrames: quality.totalVideoFrames, droppedVideoFrames: quality.droppedVideoFrames,
+    mediaError: video.error ? { code: video.error.code, message: video.error.message } : null,
+    ...lastFrame
+  };
+}
+function mark(phase) {
+  report.phase = phase;
+  const sample = snapshot();
+  report.marks.push(sample);
+  console.info("MEDIA_PHASE", JSON.stringify(sample));
+  return sample;
+}
+function nextFrame(timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      video.cancelVideoFrameCallback(id);
+      reject(new Error("Timed out waiting for a frame submitted to the compositor"));
+    }, timeoutMs);
+    const id = video.requestVideoFrameCallback((_, frame) => {
+      clearTimeout(timer);
+      rememberFrame(frame);
+      resolve(frame);
+    });
+  });
+}
+async function advancingFrames() {
+  let previous = await nextFrame();
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    const frame = await nextFrame(Math.max(1, deadline - performance.now()));
+    if (!video.paused && !video.seeking && frame.mediaTime > previous.mediaTime &&
+        frame.presentedFrames > previous.presentedFrames) return;
+    previous = frame;
+  }
+  throw new Error("Playback did not advance across two frame submissions");
+}
+function playWithTimeout() {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out starting playback")), 15000);
+    video.play().then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+for (const type of ["loadedmetadata", "seeking", "seeked", "waiting", "stalled", "error"]) {
+  video.addEventListener(type, () => report.events.push({ type, ...snapshot() }));
+}
+document.addEventListener("visibilitychange", () => report.events.push({
+  type: "visibilitychange", ...snapshot()
+}));
+
+// Locate this HTML alongside the two recorded MP4s. Start only after CDP Media.enable.
+async function run(codec) {
+  if (started || !["h264", "h265"].includes(codec)) throw new Error("Use a new page per codec");
+  started = true;
+  report.codec = codec;
+  let timer;
+  try {
+    if (document.visibilityState !== "visible") throw new Error("Test page is hidden");
+    if (typeof video.requestVideoFrameCallback !== "function") throw new Error("Missing frame callback API");
+    timer = setInterval(() => {
+      report.samples.push(snapshot());
+      if (!video.paused) armFrameProbe();
+    }, 1000);
+    video.src = "big-buck-bunny-1080p-" + codec + ".mp4";
+    report.src = video.src;
+    mark("loading");
+    await playWithTimeout();
+    await nextFrame();
+    mark("warmup");
+    await sleep(10000);
+    await advancingFrames();
+    const start = mark("playingStart");
+    await sleep(60000);
+    await nextFrame();
+    const end = mark("playingEnd");
+    observePause = true;
+    armFrameProbe();
+    video.pause();
+    mark("drain");
+    await sleep(3000);
+    const pausedStart = mark("pausedStart");
+    await sleep(15000);
+    const pausedEnd = mark("pausedEnd");
+    const fields = ["webkitDecodedFrameCount", "webkitDroppedFrameCount",
+                    "totalVideoFrames", "droppedVideoFrames", "presentedFrames"];
+    function changes(a, b) {
+      const interior = [...report.samples, ...report.events].filter(s => s.t > a.t && s.t < b.t);
+      const readings = [a, ...interior.sort((x, y) => x.t - y.t), b];
+      const summary = { elapsedMs: b.t - a.t, counterDecreases: [],
+                        alwaysVisible: readings.every(s => s.visibility === "visible") };
+      for (const field of fields) {
+        let previous = null;
+        for (const s of readings) {
+          if (!Number.isFinite(s[field])) continue;
+          if (previous !== null && s[field] < previous) {
+            summary.counterDecreases.push({ field, t: s.t, from: previous, to: s[field] });
+          }
+          previous = s[field];
+        }
+        const continuous = !summary.counterDecreases.some(r => r.field === field);
+        summary[field] = continuous && Number.isFinite(a[field]) && Number.isFinite(b[field])
+          ? b[field] - a[field] : null;
+      }
+      return summary;
+    }
+    report.playing = changes(start, end);
+    report.paused = changes(pausedStart, pausedEnd);
+    mark("complete");
+  } catch (e) {
+    report.failure = { message: String(e), phase: report.phase };
+    video.pause();
+    mark("failed");
+  } finally {
+    clearInterval(timer);
+    observePause = false;
+    if (frameProbe !== null) video.cancelVideoFrameCallback(frameProbe);
+    frameProbe = null;
+  }
+  return report;
+}
+// Optional screenshot after the timed test. The page stays paused at this actual decoded frame.
+async function seekEvidence(seconds) {
+  if (report.phase !== "complete" || !Number.isFinite(seconds) ||
+      seconds <= 0 || seconds >= video.duration || Math.abs(video.currentTime - seconds) < 0.05) {
+    throw new Error("Choose a distinct timestamp within the clip after measurement");
+  }
+  if (!video.paused || document.visibilityState !== "visible") throw new Error("Use a visible, paused page");
+  const seeked = new Promise((resolve, reject) => {
+    const onSeeked = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      video.removeEventListener("seeked", onSeeked);
+      reject(new Error("Screenshot seek did not complete"));
+    }, 5000);
+    video.addEventListener("seeked", onSeeked, { once: true });
+  });
+  const evidence = Promise.all([nextFrame(), seeked]);
+  video.currentTime = seconds;
+  await evidence;
+  await sleep(100); // Allow a paint interval before the external X display capture.
+  const sample = snapshot();
+  if (Math.abs(sample.framePts - seconds) > 0.1) {
+    throw new Error("Screenshot seek returned another timestamp: " + sample.framePts);
+  }
+  return sample;
+}
+window.measurement = { run, report, snapshot, seekEvidence };
+</script>
+</html>

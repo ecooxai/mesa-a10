@@ -651,6 +651,32 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       PVR_PER_ARCH(g9p_run_fills)(device, sub_cmd);
    }
 
+   if (util_dynarray_num_elements(&sub_cmd->g9p_indirects, char)) {
+      /* the arguments may come from earlier GPU work (Dawn validates them by a compute pass) */
+      const int64_t tw = os_time_get_nano();
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
+
+      if (wait) {
+         VkResult result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
+         struct vk_sync *s = queue->last_job_signal_sync[i];
+
+         if (s) {
+            VkResult result = vk_sync_wait(&device->vk, s, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+            if (result != VK_SUCCESS)
+               return result;
+         }
+      }
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g9p: wait indirect %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
+      PVR_PER_ARCH(g9p_patch_indirects)(device, sub_cmd);
+   }
+
    sub_cmd->job.g9p.oclqry_base = sub_cmd->query_pool ? sub_cmd->query_pool->result_buffer->dev_addr.addr : 0;
 
    {
@@ -658,6 +684,16 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
 
       if (result != VK_SUCCESS)
          return result;
+   }
+
+   util_dynarray_foreach (&sub_cmd->g9p_timestamps, struct g9p_timestamp_write, ts) {
+      if (ts->at_begin) {
+         VK_FROM_HANDLE(pvr_query_pool, pool, ts->query_pool);
+         uint64_t *timestamps = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         uint32_t *available = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+         timestamps[ts->query] = (uint64_t)os_time_get_nano();
+         available[ts->query] = 1;
+      }
    }
 
    u_foreach_bit (view_idx, sub_cmd->view_mask) {
@@ -673,6 +709,17 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       if (result != VK_SUCCESS)
          return result;
    }
+
+   util_dynarray_foreach (&sub_cmd->g9p_timestamps, struct g9p_timestamp_write, ts) {
+      if (!ts->at_begin) {
+         VK_FROM_HANDLE(pvr_query_pool, pool, ts->query_pool);
+         uint64_t *timestamps = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         uint32_t *available = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+         timestamps[ts->query] = (uint64_t)os_time_get_nano();
+         available[ts->query] = 1;
+      }
+   }
+
    PVR_G5P_HOOK(xfb_after_job, device, queue, cmd_buffer, sub_cmd)
 
    return PVR_PER_ARCH(g9p_xfb_after_job)(device, queue, cmd_buffer, sub_cmd);
@@ -693,6 +740,49 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    if (result != VK_SUCCESS)
       return result;
 
+   /* G9P_SKIP_COMPUTE (debug): compute jobs are signalled, not run */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SKIP_COMPUTE")) {
+      result = vk_sync_signal(&device->vk, sync, 0);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, sync);
+         return result;
+      }
+      pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
+      return VK_SUCCESS;
+   }
+
+   if (util_dynarray_num_elements(&sub_cmd->g9p_indirect_dispatches, char)) {
+      /* the group counts may come from earlier GPU work (a culling pass, Dawn's validation) */
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+
+      if (wait)
+         result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      for (unsigned i = 0; result == VK_SUCCESS && i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
+         if (queue->last_job_signal_sync[i])
+            result = vk_sync_wait(&device->vk, queue->last_job_signal_sync[i], 0,
+                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      }
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, sync);
+         return result;
+      }
+      PVR_PER_ARCH(g9p_patch_dispatches)(device, sub_cmd);
+   }
+
+   /* G9P_WAITDEPS (debug): time a compute job's dependencies apart from the job */
+   if (getenv("G9P_WAITDEPS")) {
+      const int64_t tw = os_time_get_nano();
+      struct vk_sync *w = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+      if (w)
+         vk_sync_wait(&device->vk, w, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      const int64_t tw1 = os_time_get_nano();
+      for (unsigned i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++)
+         if (queue->last_job_signal_sync[i])
+            vk_sync_wait(&device->vk, queue->last_job_signal_sync[i], 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      fprintf(stderr, "g9p: compute deps %" PRId64 " us, then last jobs %" PRId64 " us\n",
+              (tw1 - tw) / 1000, (os_time_get_nano() - tw1) / 1000);
+   }
+
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,
       sub_cmd,
@@ -703,13 +793,37 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       return result;
    }
 
-   /* G9P_SYNC: wait for each compute job too */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC") &&
-       vk_sync_wait(&device->vk, sync, 0, VK_SYNC_WAIT_COMPLETE,
-                    os_time_get_absolute_timeout(3000000000ull)) != VK_SUCCESS)
-      fprintf(stderr, "g9p: compute job timed out\n");
-   else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC"))
-      fprintf(stderr, "g9p: compute job done\n");
+   /* Match recorded dispatches to an accepted submission, without waiting. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       getenv("G9P_PIPELOG")) {
+      static uint32_t trace_submissions;
+      uint32_t ordinal = p_atomic_inc_return(&trace_submissions);
+      if (ordinal <= 32)
+         fprintf(stderr, "g9p: compute submit %u device %p batch %u dispatches %u\n",
+                 ordinal, (void *)device, sub_cmd->g9p_trace_id,
+                 sub_cmd->g9p_trace_dispatch_count);
+   }
+
+   /*
+    * Workaround for stock A10 powervr.ko write_compute_command() bug:
+    * the kernel writes raw seq (entryIdx=0) instead of sched_token(seq) into
+    * compute commands, so two in-flight compute jobs collide in the RTKit DAG
+    * ("DAG: Non Sequential Stamp Updates seen"). Waiting for each compute job
+    * to retire keeps at most one compute job live in the DAG at a time.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       !getenv("G9P_NO_COMPUTE_SYNC")) {
+      const int64_t tw = os_time_get_nano();
+      VkResult wait_res = vk_sync_wait(&device->vk, sync, 0,
+                                       VK_SYNC_WAIT_COMPLETE,
+                                       os_time_get_absolute_timeout(5000000000ull));
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g9p: wait compute %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
+      if (wait_res != VK_SUCCESS)
+         fprintf(stderr, "g9p: compute job timed out (%d)\n", wait_res);
+      else if (getenv("G9P_SYNC"))
+         fprintf(stderr, "g9p: compute job done\n");
+   }
 
    pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
 
@@ -787,20 +901,39 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
 static VkResult
 g9p_process_query(struct pvr_device *device, struct pvr_queue *queue, const struct pvr_query_info *info)
 {
-   for (unsigned t = 0; t < ARRAY_SIZE(queue->last_job_signal_sync); t++) {
-      struct vk_sync *s[2] = { queue->last_job_signal_sync[t], queue->next_job_wait_sync[t] };
+   bool need_sync = true;
+   if (info->type == PVR_QUERY_TYPE_WRITE_TIMESTAMP) {
+      need_sync = false;
+   } else if (info->type == PVR_QUERY_TYPE_RESET_QUERY_POOL) {
+      VK_FROM_HANDLE(pvr_query_pool, pool, info->reset_query_pool.query_pool);
+      if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP)
+         need_sync = false;
+   }
 
-      for (unsigned i = 0; i < 2; i++) {
-         if (!s[i])
-            continue;
-         VkResult result = vk_sync_wait(&device->vk, s[i], 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+   if (need_sync) {
+      for (unsigned t = 0; t < ARRAY_SIZE(queue->last_job_signal_sync); t++) {
+         struct vk_sync *s[2] = { queue->last_job_signal_sync[t], queue->next_job_wait_sync[t] };
 
-         if (result != VK_SUCCESS)
-            return result;
+         for (unsigned i = 0; i < 2; i++) {
+            if (!s[i])
+               continue;
+            VkResult result = vk_sync_wait(&device->vk, s[i], 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+            if (result != VK_SUCCESS)
+               return result;
+         }
       }
    }
 
    switch (info->type) {
+   case PVR_QUERY_TYPE_WRITE_TIMESTAMP: {
+      VK_FROM_HANDLE(pvr_query_pool, pool, info->write_timestamp.query_pool);
+      uint64_t *timestamps = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      uint32_t *available = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      timestamps[info->write_timestamp.query] = (uint64_t)os_time_get_nano();
+      available[info->write_timestamp.query] = 1;
+      break;
+   }
    case PVR_QUERY_TYPE_AVAILABILITY_WRITE: {
       const uint32_t *index = pvr_bo_suballoc_get_map_addr(info->availability_write.index_bo);
       uint32_t *available = pvr_bo_suballoc_get_map_addr(info->availability_write.availability_bo);
@@ -812,12 +945,13 @@ g9p_process_query(struct pvr_device *device, struct pvr_queue *queue, const stru
    case PVR_QUERY_TYPE_RESET_QUERY_POOL: {
       VK_FROM_HANDLE(pvr_query_pool, pool, info->reset_query_pool.query_pool);
       uint32_t *available = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-      uint32_t *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      uint8_t *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      const uint32_t elem_stride = pool->result_elem_stride ? pool->result_elem_stride : sizeof(uint32_t);
 
       memset(available + info->reset_query_pool.first_query, 0,
              info->reset_query_pool.query_count * sizeof(uint32_t));
-      memset(results + info->reset_query_pool.first_query, 0,
-             info->reset_query_pool.query_count * sizeof(uint32_t));
+      memset(results + (size_t)info->reset_query_pool.first_query * elem_stride, 0,
+             (size_t)info->reset_query_pool.query_count * elem_stride);
       break;
    }
    case PVR_QUERY_TYPE_COPY_QUERY_RESULTS: {
@@ -825,14 +959,17 @@ g9p_process_query(struct pvr_device *device, struct pvr_queue *queue, const stru
       VK_FROM_HANDLE(pvr_buffer, buffer, info->copy_query_results.dst_buffer);
       const VkQueryResultFlags flags = info->copy_query_results.flags;
       const uint32_t *available = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-      const uint32_t *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      const void *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
       uint8_t *dst = PVR_PER_ARCH(g9p_cpu_addr)(device, buffer->dev_addr.addr + info->copy_query_results.dst_offset);
 
       if (!dst)
          return vk_error(device, VK_ERROR_DEVICE_LOST);
       for (uint32_t i = 0; i < info->copy_query_results.query_count; i++, dst += info->copy_query_results.stride) {
          const uint32_t q = info->copy_query_results.first_query + i;
-         const uint64_t v[2] = { results[q], available[q] };
+         const uint64_t val = (pool->query_type == VK_QUERY_TYPE_TIMESTAMP)
+                                 ? ((const uint64_t *)results)[q]
+                                 : ((const uint32_t *)results)[q];
+         const uint64_t v[2] = { val, available[q] };
          const bool has_value = v[1] || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
 
          for (unsigned w = 0; w < 2; w++) {

@@ -1,0 +1,639 @@
+From 6660c2f7dc8e5cccf8060089dfa8fa0542339e00 Mon Sep 17 00:00:00 2001
+From: ecoo <you@example.com>
+Date: Sat, 28 Nov 2026 02:40:36 -0800
+Subject: [PATCH] Preserve exported VA surfaces with DMABUF CAPTURE
+
+Backport source fixes and preserve exported backing, validate layout and checked synchronization. Private process-selected candidate pending physical iPad validation.
+
+Generated-by: LLM
+---
+ src/context.c      | 209 ++++++++++++++++++++++++++++++++++++++++-----
+ src/decode.c       |  33 +++++--
+ src/driver.c       |  12 +++
+ src/surface.c      |  89 ++++++++++++++++---
+ src/v4l2_request.h |  14 +++
+ 5 files changed, 321 insertions(+), 36 deletions(-)
+
+diff --git a/src/context.c b/src/context.c
+index d905a6b..ed3466b 100644
+--- a/src/context.c
++++ b/src/context.c
+@@ -26,21 +26,22 @@
+ #include "v4l2_request.h"
+ 
+ static int set_format(struct v4l2r_context *ctx, enum v4l2_buf_type type,
+-		      uint32_t pixelformat, uint32_t buffersize)
++		      uint32_t pixelformat, uint32_t width, uint32_t height,
++		      uint32_t buffersize)
+ {
+ 	struct v4l2_format format = {
+ 		.type = type,
+ 	};
+ 
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(type)) {
+-		format.fmt.pix_mp.width = ctx->picture_width;
+-		format.fmt.pix_mp.height = ctx->picture_height;
++		format.fmt.pix_mp.width = width;
++		format.fmt.pix_mp.height = height;
+ 		format.fmt.pix_mp.pixelformat = pixelformat;
+ 		format.fmt.pix_mp.plane_fmt[0].sizeimage = buffersize;
+ 		format.fmt.pix_mp.num_planes = 1;
+ 	} else {
+-		format.fmt.pix.width = ctx->picture_width;
+-		format.fmt.pix.height = ctx->picture_height;
++		format.fmt.pix.width = width;
++		format.fmt.pix.height = height;
+ 		format.fmt.pix.pixelformat = pixelformat;
+ 		format.fmt.pix.sizeimage = buffersize;
+ 	}
+@@ -120,7 +121,8 @@ static bool try_framesize(struct v4l2r_context *ctx, uint32_t pixelformat)
+  *  3. any known format with matching bit depth,
+  *  4. any known format.
+  */
+-static int select_capture_format(struct v4l2r_context *ctx)
++static int select_capture_format(struct v4l2r_context *ctx,
++				 struct v4l2r_surface *surface)
+ {
+ 	enum v4l2_buf_type type = ctx->capture_format.type;
+ 	const struct v4l2r_format_info *info;
+@@ -166,7 +168,11 @@ static int select_capture_format(struct v4l2r_context *ctx)
+ 	if (!best)
+ 		return -EINVAL;
+ 
+-	return set_format(ctx, type, best, 0);
++	/* Clients may allocate a padded surface larger than the coded picture.
++	 * Keep its advertised chroma offset when importing pre-exported memory. */
++	return set_format(ctx, type, best,
++			surface->backing ? surface->backing->width : ctx->picture_width,
++			surface->backing ? surface->backing->height : ctx->picture_height, 0);
+ }
+ 
+ /* --- OUTPUT bitstream buffers with their media requests --- */
+@@ -380,7 +386,7 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
+ {
+ 	struct v4l2_create_buffers buffers = {
+ 		.count = 1,
+-		.memory = V4L2_MEMORY_MMAP,
++		.memory = ctx->capture_memory,
+ 		.format = ctx->capture_format,
+ 	};
+ 	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+@@ -428,12 +434,17 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(buffer.type)) {
+ 		capture->nb_planes = ctx->capture_format.fmt.pix_mp.num_planes;
+ 		for (unsigned int i = 0; i < capture->nb_planes; i++) {
+-			capture->plane_mem_offset[i] = buffer.m.planes[i].m.mem_offset;
++			/* mem_offset is only meaningful for MMAP buffers. */
++			capture->plane_mem_offset[i] =
++				ctx->capture_memory == V4L2_MEMORY_MMAP ?
++				buffer.m.planes[i].m.mem_offset : 0;
+ 			capture->plane_size[i] = buffer.m.planes[i].length;
+ 		}
+ 	} else {
+ 		capture->nb_planes = 1;
+-		capture->plane_mem_offset[0] = buffer.m.offset;
++		capture->plane_mem_offset[0] =
++			ctx->capture_memory == V4L2_MEMORY_MMAP ?
++			buffer.m.offset : 0;
+ 		capture->plane_size[0] = buffer.length;
+ 	}
+ 
+@@ -464,7 +475,7 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
+  * read fence a GPU attaches while sampling it. Buffers that were never exported
+  * carry fd == -1 and are skipped.
+  */
+-static void capture_wait_readers(struct v4l2r_capture_buffer *capture)
++static int capture_wait_readers(struct v4l2r_capture_buffer *capture)
+ {
+ 	for (unsigned int i = 0; i < capture->nb_planes; i++) {
+ 		struct pollfd pfd = {
+@@ -475,8 +486,105 @@ static void capture_wait_readers(struct v4l2r_capture_buffer *capture)
+ 		if (capture->dmabuf_fd[i] < 0)
+ 			continue;
+ 
+-		poll(&pfd, 1, V4L2R_POLL_TIMEOUT_MS);
++		int ret = poll(&pfd, 1, V4L2R_POLL_TIMEOUT_MS);
++		if (ret < 0)
++			return -errno;
++		if (!ret)
++			return -ETIMEDOUT;
++		if (!(pfd.revents & POLLOUT) ||
++		    (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
++			return -EIO;
++	}
++	return 0;
++}
++
++/*
++ * Does standalone backing have exactly the layout of this context's CAPTURE
++ * format? Only then can the decoder write into it in place of an MMAP
++ * buffer: the client has already been told this pitch and chroma offset
++ * through vaExportSurfaceHandle(), and the kernel refuses an imported
++ * dma-buf smaller than sizeimage.
++ */
++static bool backing_matches_capture(const struct v4l2r_context *ctx,
++				    const struct v4l2r_surface_backing *backing)
++{
++	const struct v4l2_format *fmt = &ctx->capture_format;
++
++	if (backing->pixelformat != v4l2r_format_pixelformat(fmt) ||
++	    backing->width != v4l2r_format_width(fmt) ||
++	    backing->height != v4l2r_format_height(fmt) ||
++	    backing->pitch != v4l2r_format_bytesperline(fmt))
++		return false;
++
++	if (V4L2_TYPE_IS_MULTIPLANAR(fmt->type)) {
++		if (backing->nb_planes != fmt->fmt.pix_mp.num_planes)
++			return false;
++		for (unsigned int i = 0; i < backing->nb_planes; i++)
++			if (backing->plane_size[i] <
++			    fmt->fmt.pix_mp.plane_fmt[i].sizeimage)
++				return false;
++	} else {
++		if (backing->nb_planes != 1 ||
++		    backing->plane_size[0] < fmt->fmt.pix.sizeimage)
++			return false;
++	}
++
++	return true;
++}
++
++/*
++ * DMABUF mode: point CAPTURE buffer |index| at the surface's standalone
++ * backing, so the decoder writes into the very dma-buf the client already
++ * exported. A surface without backing gets one allocated (a recycled
++ * buffer could keep its old memory, but a fresh backing keeps every
++ * surface's export stable and independent of buffer recycling).
++ */
++static int capture_attach_backing(struct v4l2r_context *ctx, int index,
++				  struct v4l2r_surface *surface)
++{
++	struct v4l2r_capture_buffer *capture = &ctx->captures[index];
++	struct v4l2r_surface_backing *backing;
++
++	if (!surface->backing &&
++	    v4l2r_surface_alloc_backing(ctx->drv, surface) != VA_STATUS_SUCCESS) {
++		v4l2r_log("failed to allocate dma-buf backing for surface 0x%08x\n",
++			  surface->id);
++		return -ENOMEM;
++	}
++	backing = surface->backing;
++
++	if (!backing_matches_capture(ctx, backing)) {
++		v4l2r_log("surface 0x%08x backing (%.4s %ux%u pitch %u) does not "
++			  "match the CAPTURE format (%.4s %ux%u pitch %u)\n",
++			  surface->id, (const char *)&backing->pixelformat,
++			  backing->width, backing->height, backing->pitch,
++			  (const char *)&(uint32_t){v4l2r_format_pixelformat(&ctx->capture_format)},
++			  v4l2r_format_width(&ctx->capture_format),
++			  v4l2r_format_height(&ctx->capture_format),
++			  v4l2r_format_bytesperline(&ctx->capture_format));
++		return -EINVAL;
++	}
++
++	capture_buffer_cleanup(ctx, capture);
++
++	capture->nb_planes = backing->nb_planes;
++	for (unsigned int i = 0; i < backing->nb_planes; i++) {
++		int fd = fcntl(backing->dmabuf_fd[i], F_DUPFD_CLOEXEC, 0);
++
++		if (fd < 0) {
++			int ret = -errno;
++			for (unsigned int j = 0; j < i; j++) {
++				close(capture->dmabuf_fd[j]);
++				capture->dmabuf_fd[j] = -1;
++			}
++			return ret;
++		}
++		capture->dmabuf_fd[i] = fd;
++		capture->plane_size[i] = backing->plane_size[i];
++		capture->plane_mem_offset[i] = 0;
+ 	}
++
++	return 0;
+ }
+ 
+ /*
+@@ -501,6 +609,41 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
+ 	/* Refresh the completion counter with anything already finished. */
+ 	v4l2r_reap_capture(ctx);
+ 
++	/*
++	 * The first buffer fixes the queue's memory type. Normally the
++	 * decoder allocates (MMAP). But a client that exports a surface
++	 * before decoding into it - Chromium creates each VA surface, calls
++	 * vaExportSurfaceHandle() at once and imports the dma-buf into its
++	 * GPU, then decodes - already holds the standalone backing that
++	 * export produced, and would keep showing that never-written
++	 * memory if the decode went to a fresh MMAP buffer. In that case
++	 * run the queue in DMABUF mode and decode into the exported memory.
++	 * The format converter chain has its own backing rules, keep MMAP
++	 * there.
++	 */
++	if (!ctx->capture_memory) {
++		if (!ctx->conv && surface->backing) {
++			if (!(ctx->capture_capabilities & V4L2_BUF_CAP_SUPPORTS_DMABUF)) {
++				v4l2r_log("CAPTURE queue does not support dma-buf import (caps %#x)\n",
++					  ctx->capture_capabilities);
++				return -ENOTSUP;
++			}
++			ctx->capture_memory = V4L2_MEMORY_DMABUF;
++			v4l2r_trace("CAPTURE DMABUF caps=%#x\n", ctx->capture_capabilities);
++			v4l2r_log("surface 0x%08x was exported before its first "
++				  "decode; decoding into client-exported dma-bufs\n",
++				  surface->id);
++		} else {
++			ctx->capture_memory = V4L2_MEMORY_MMAP;
++		}
++	}
++	if (!ctx->conv && surface->backing &&
++	    (ctx->capture_memory != V4L2_MEMORY_DMABUF ||
++	     !backing_matches_capture(ctx, surface->backing))) {
++		v4l2r_log("cannot decode into the already-exported surface layout\n");
++		return -EINVAL;
++	}
++
+ 	if (index < 0) {
+ 		/* First decode into this surface: recycle a buffer orphaned by
+ 		 * a destroyed surface, or grow the pool. */
+@@ -514,6 +657,25 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
+ 				return index;
+ 		}
+ 
++		if (ctx->capture_memory == V4L2_MEMORY_DMABUF) {
++			int ret;
++
++			/* A recycled buffer may still be decoding into its
++			 * old memory; let that finish before re-pointing it. */
++			if (recycled &&
++			    (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS ||
++			     v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) !=
++				     VA_STATUS_SUCCESS)) {
++				free_list_push(ctx, index);
++				return -EIO;
++			}
++			ret = capture_attach_backing(ctx, index, surface);
++			if (ret < 0) {
++				free_list_push(ctx, index);
++				return ret;
++			}
++		}
++
+ 		ctx->captures[index].surface = surface;
+ 		surface->ctx = ctx;
+ 		surface->capture_index = index;
+@@ -526,9 +688,12 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
+ 	 * while any frame still references its current contents, or while
+ 	 * the format converter is still reading it. */
+ 	uint64_t t0 = v4l2r_now_ns();
+-	v4l2r_sync_capture(ctx, index);
++	if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS)
++		return -EIO;
+ 	uint64_t t1 = v4l2r_now_ns();
+-	v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq);
++	if (v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) !=
++	    VA_STATUS_SUCCESS)
++		return -EIO;
+ 	uint64_t t2 = v4l2r_now_ns();
+ 	v4l2r_convert_drain_index(ctx, index);
+ 
+@@ -542,7 +707,9 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
+ 	 * wait for readers to finish before handing the buffer back to decode.
+ 	 * No-op for a buffer never exported (fd < 0) or already idle.
+ 	 */
+-	capture_wait_readers(&ctx->captures[index]);
++	int reader_status = capture_wait_readers(&ctx->captures[index]);
++	if (reader_status < 0)
++		return reader_status;
+ 	uint64_t t3 = v4l2r_now_ns();
+ 
+ 	v4l2r_trace("bind wait (surface 0x%08x buf #%d): sync %.2f refwait %.2f "
+@@ -590,7 +757,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
+ 		return VA_STATUS_ERROR_SURFACE_BUSY;
+ 
+ 	if (starting) {
+-		ret = select_capture_format(ctx);
++		ret = select_capture_format(ctx, surface);
+ 		if (ret < 0) {
+ 			v4l2r_log("failed to select a CAPTURE format: %s\n",
+ 				  strerror(-ret));
+@@ -646,8 +813,11 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
+ 	/* The decode context provides the real storage now; drop any
+ 	 * standalone backing from pre-decode export probing. With a
+ 	 * conversion chain the backing IS the presented storage - keep it
+-	 * (v4l2r_surface_convert_backing replaces a mismatched one). */
+-	if (!ctx->conv)
++	 * (v4l2r_surface_convert_backing replaces a mismatched one). In
++	 * DMABUF mode the backing IS the CAPTURE buffer's memory, keep it
++	 * too (the buffer holds its own fds, so this only affects the
++	 * client-visible export, which must stay stable). */
++	if (!ctx->conv && ctx->capture_memory != V4L2_MEMORY_DMABUF)
+ 		v4l2r_surface_free_backing(surface);
+ 
+ 	if (starting) {
+@@ -774,7 +944,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
+ 			buffersize = 1024 * 1024;
+ 
+ 		ret = set_format(ctx, ctx->output_format.type,
+-				 ctx->codec->pixelformat, buffersize);
++				 ctx->codec->pixelformat, picture_width, picture_height,
++				 buffersize);
+ 		if (ret < 0)
+ 			goto next;
+ 
+diff --git a/src/decode.c b/src/decode.c
+index 777750b..06952c5 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -101,17 +101,39 @@ static uint32_t capture_surface_id(struct v4l2r_context *ctx, uint32_t index)
+ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
+ {
+ 	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
++	const struct v4l2r_capture_buffer *capture = NULL;
++
++	/* A DMABUF-mode CAPTURE buffer names its memory on every queue. */
++	if (!V4L2_TYPE_IS_OUTPUT(buffer->type) &&
++	    buffer->memory == V4L2_MEMORY_DMABUF)
++		capture = &ctx->captures[buffer->index];
+ 
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(buffer->type)) {
+ 		planes[0].bytesused = buffer->bytesused;
+ 		buffer->bytesused = 0;
+ 		buffer->length = 1;
+ 		buffer->m.planes = planes;
++		if (capture) {
++			buffer->length = capture->nb_planes;
++			for (unsigned int i = 0; i < capture->nb_planes; i++) {
++				planes[i].m.fd = capture->dmabuf_fd[i];
++				planes[i].length = capture->plane_size[i];
++			}
++		}
++	} else if (capture) {
++		buffer->m.fd = capture->dmabuf_fd[0];
++		buffer->length = capture->plane_size[0];
+ 	}
+ 
+ 	if (ioctl(ctx->video_fd, VIDIOC_QBUF, buffer) < 0)
+ 		return -errno;
+ 
++	if (capture)
++		for (unsigned int i = 0; i < capture->nb_planes; i++)
++			v4l2r_trace_dmabuf("qbuf", capture_surface_id(ctx, buffer->index),
++					   buffer->index, i, capture->dmabuf_fd[i],
++					   capture->plane_size[i]);
++
+ 	if (V4L2_TYPE_IS_OUTPUT(buffer->type)) {
+ 		ctx->queued_output |= 1u << buffer->index;
+ 		v4l2r_trace("QBUF OUTPUT  #%u -> CAPTURE #%d (request %d)\n",
+@@ -139,7 +161,7 @@ static int queue_capture_buffer(struct v4l2r_context *ctx, uint32_t index)
+ 	struct v4l2_buffer buffer = {
+ 		.index = index,
+ 		.type = ctx->capture_format.type,
+-		.memory = V4L2_MEMORY_MMAP,
++		.memory = ctx->capture_memory,
+ 	};
+ 
+ 	return queue_buffer(ctx, &buffer);
+@@ -167,11 +189,12 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+ 	struct v4l2_buffer buffer = {
+ 		.type = type,
+-		.memory = V4L2_MEMORY_MMAP,
++		.memory = V4L2_TYPE_IS_OUTPUT(type) ? V4L2_MEMORY_MMAP :
++						      ctx->capture_memory,
+ 	};
+ 
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(type)) {
+-		buffer.length = 1;
++		buffer.length = VIDEO_MAX_PLANES;
+ 		buffer.m.planes = planes;
+ 	}
+ 
+@@ -186,10 +209,10 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 		ctx->queued_capture &= ~(UINT64_C(1) << buffer.index);
+ 		ctx->completed++;
+ 		v4l2r_trace("DQBUF CAPTURE #%u (surface 0x%08x) decode done, "
+-			  "completed #%llu, %u still in flight\n", buffer.index,
++			  "completed #%llu, %u still in flight, flags=%#x\n", buffer.index,
+ 			  capture_surface_id(ctx, buffer.index),
+ 			  (unsigned long long)ctx->completed,
+-			  __builtin_popcountll(ctx->queued_capture));
++			  __builtin_popcountll(ctx->queued_capture), buffer.flags);
+ 		if (buffer.index < ctx->nb_captures &&
+ 		    ctx->captures[buffer.index].surface) {
+ 			ctx->captures[buffer.index].surface->status =
+diff --git a/src/driver.c b/src/driver.c
+index 1f93497..1867e08 100644
+--- a/src/driver.c
++++ b/src/driver.c
+@@ -70,6 +70,18 @@ void v4l2r_trace(const char *fmt, ...)
+ 	fputs(buf, stderr);
+ }
+ 
++void v4l2r_trace_dmabuf(const char *operation, VASurfaceID surface, int index,
++			unsigned int plane, int fd, uint32_t size)
++{
++	struct stat st;
++
++	if (getenv("LIBVA_V4L2_TRACE") && fstat(fd, &st) == 0)
++		v4l2r_trace("dma-buf %s surface=%#x index=%d plane=%u fd=%d "
++			    "dev=%llu ino=%llu bytes=%u\n", operation, surface, index,
++			    plane, fd, (unsigned long long)st.st_dev,
++			    (unsigned long long)st.st_ino, size);
++}
++
+ /* --- codec and format tables --- */
+ 
+ static const struct v4l2r_codec *const codecs[] = {
+diff --git a/src/surface.c b/src/surface.c
+index f7fe03d..124a03d 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -62,6 +62,7 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
+ 		surface->fourcc = fourcc;
+ 		surface->capture_index = -1;
+ 		surface->status = VASurfaceReady;
++		v4l2r_trace("create surface=%#x width=%u height=%u\n", id, width, height);
+ 
+ 		surfaces[i] = id;
+ 	}
+@@ -108,6 +109,7 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
+ 
+ 		v4l2r_surface_free_backing(surface);
+ 
++		v4l2r_trace("destroy surface=%#x\n", surface_list[i]);
+ 		pthread_mutex_lock(&drv->mutex);
+ 		v4l2r_handles_free(&drv->surfaces, surface_list[i]);
+ 		pthread_mutex_unlock(&drv->mutex);
+@@ -386,10 +388,48 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
+ 			backing->nb_planes = 1;
+ 		}
+ 
++		/* Export may precede context creation, so the codec is unknown.
++		 * Reserve enough tail storage for every codec with this layout;
++		 * AVD keeps codec-specific reference data after the visible image. */
++		struct v4l2_format allocation = format;
++		for (unsigned int c = 1; c < drv->decoders[n].nb_pixelformats; c++) {
++			struct v4l2_format candidate = format;
++			if (mplane)
++				out.fmt.pix_mp.pixelformat = drv->decoders[n].pixelformats[c];
++			else
++				out.fmt.pix.pixelformat = drv->decoders[n].pixelformats[c];
++			if (ioctl(fd, VIDIOC_S_FMT, &out) < 0 ||
++			    ioctl(fd, VIDIOC_S_FMT, &candidate) < 0)
++				continue;
++			if (v4l2r_format_pixelformat(&candidate) != pixelformat ||
++			    v4l2r_format_width(&candidate) != backing->width ||
++			    v4l2r_format_height(&candidate) != backing->height ||
++			    v4l2r_format_bytesperline(&candidate) != backing->pitch)
++				continue;
++			if (mplane) {
++				if (candidate.fmt.pix_mp.num_planes != backing->nb_planes)
++					continue;
++				for (unsigned int i = 0; i < backing->nb_planes; i++)
++					if (candidate.fmt.pix_mp.plane_fmt[i].sizeimage >
++					    allocation.fmt.pix_mp.plane_fmt[i].sizeimage)
++						allocation.fmt.pix_mp.plane_fmt[i].sizeimage =
++							candidate.fmt.pix_mp.plane_fmt[i].sizeimage;
++			} else if (candidate.fmt.pix.sizeimage > allocation.fmt.pix.sizeimage) {
++				allocation.fmt.pix.sizeimage = candidate.fmt.pix.sizeimage;
++			}
++		}
++		if (mplane)
++			out.fmt.pix_mp.pixelformat = coded;
++		else
++			out.fmt.pix.pixelformat = coded;
++		if (ioctl(fd, VIDIOC_S_FMT, &out) < 0 ||
++		    ioctl(fd, VIDIOC_S_FMT, &format) < 0)
++			goto next;
++
+ 		buffers = (struct v4l2_create_buffers) {
+ 			.count = 1,
+ 			.memory = V4L2_MEMORY_MMAP,
+-			.format = format,
++			.format = allocation,
+ 		};
+ 		if (ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
+ 			goto next;
+@@ -446,8 +486,8 @@ next:
+ }
+ 
+ /* Backing for a bare (unbound) surface, sized like the surface itself. */
+-static VAStatus backing_alloc_default(struct v4l2r_driver *drv,
+-				      struct v4l2r_surface *surface)
++VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
++				     struct v4l2r_surface *surface)
+ {
+ 	uint32_t pixelformat = V4L2_PIX_FMT_NV12;
+ 
+@@ -577,12 +617,20 @@ VAStatus v4l2r_surface_capture_view(struct v4l2r_surface *surface,
+ 	if (need_maps) {
+ 		for (unsigned int i = 0; i < capture->nb_planes; i++) {
+ 			if (!capture->map[i]) {
+-				void *addr = mmap(NULL,
+-					capture->plane_size[i],
+-					PROT_READ | PROT_WRITE,
+-					MAP_SHARED,
+-					ctx->video_fd,
+-					capture->plane_mem_offset[i]);
++				void *addr;
++
++				/* DMABUF-mode buffers have no mmap offset on
++				 * the video node; map the dma-buf itself. */
++				if (ctx->capture_memory == V4L2_MEMORY_DMABUF)
++					addr = mmap(NULL, capture->plane_size[i],
++						    PROT_READ | PROT_WRITE,
++						    MAP_SHARED,
++						    capture->dmabuf_fd[i], 0);
++				else
++					addr = mmap(NULL, capture->plane_size[i],
++						    PROT_READ | PROT_WRITE,
++						    MAP_SHARED, ctx->video_fd,
++						    capture->plane_mem_offset[i]);
+ 				if (addr == MAP_FAILED)
+ 					return VA_STATUS_ERROR_OPERATION_FAILED;
+ 				capture->map[i] = addr;
+@@ -617,7 +665,7 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
+ 
+ 	/* Unbound surface: use (or create) standalone backing. */
+ 	if (!surface->backing) {
+-		VAStatus status = backing_alloc_default(drv, surface);
++		VAStatus status = v4l2r_surface_alloc_backing(drv, surface);
+ 		if (status != VA_STATUS_SUCCESS)
+ 			return status;
+ 	}
+@@ -781,13 +829,30 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
+ 	 * conversion) to finish so a consumer that does not vaSyncSurface()
+ 	 * itself (e.g. --vo=dmabuf-wayland) cannot read a partially decoded
+ 	 * frame. No-op for unbound or already-idle surfaces. */
+-	v4l2r_surface_ready(surface);
++	status = v4l2r_surface_ready(surface);
++	if (status != VA_STATUS_SUCCESS)
++		return status;
+ 
+ 	status = v4l2r_surface_view(drv, surface, false, &view);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+-	return fill_prime_descriptor(&view, flags, descriptor);
++	status = fill_prime_descriptor(&view, flags, descriptor);
++	if (status == VA_STATUS_SUCCESS && getenv("LIBVA_V4L2_TRACE")) {
++		VADRMPRIMESurfaceDescriptor *prime = descriptor;
++		for (unsigned int i = 0; i < prime->num_objects; i++)
++			v4l2r_trace_dmabuf("export", surface_id, surface->capture_index,
++					   i, prime->objects[i].fd, prime->objects[i].size);
++		for (unsigned int i = 0; i < prime->num_layers; i++)
++			for (unsigned int j = 0; j < prime->layers[i].num_planes; j++)
++				v4l2r_trace("layout surface=%#x width=%u height=%u layer=%u "
++					    "plane=%u object=%u pitch=%u offset=%u\n",
++					    surface_id, prime->width, prime->height, i, j,
++					    prime->layers[i].object_index[j],
++					    prime->layers[i].pitch[j],
++					    prime->layers[i].offset[j]);
++	}
++	return status;
+ }
+ 
+ /* --- unsupported display path --- */
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 80ca83e..fce4284 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -83,6 +83,8 @@ struct v4l2r_codec;
+ 
+ void v4l2r_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ void v4l2r_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++void v4l2r_trace_dmabuf(const char *operation, VASurfaceID surface, int index,
++			unsigned int plane, int fd, uint32_t size);
+ 
+ /*
+  * One V4L2 stateless decoder found during device enumeration: the media
+@@ -199,6 +201,10 @@ struct v4l2r_frame_view {
+ 	void *map[VIDEO_MAX_PLANES];		/* valid when maps requested */
+ };
+ 
++/* Allocate standalone backing sized like the surface itself. */
++VAStatus v4l2r_surface_alloc_backing(struct v4l2r_driver *drv,
++				     struct v4l2r_surface *surface);
++
+ /* Resolve the memory view of a surface, allocating standalone backing
+  * for unbound surfaces on demand. */
+ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
+@@ -282,6 +288,14 @@ struct v4l2r_context {
+ 	uint32_t output_capabilities;
+ 	uint32_t capture_capabilities;
+ 	bool streaming;			/* CAPTURE side fully configured */
++	/*
++	 * Memory type of the CAPTURE queue, fixed by the first buffer created
++	 * on it (V4L2 does not allow mixing): V4L2_MEMORY_MMAP, the default,
++	 * or V4L2_MEMORY_DMABUF when the client exported (and imported into
++	 * its GPU) the surface memory before ever decoding into it - see
++	 * capture_buffer_bind() in context.c. 0 until decided.
++	 */
++	enum v4l2_memory capture_memory;
+ 
+ 	struct v4l2r_output_buffer output[V4L2R_OUTPUT_BUFFERS];
+ 	uint8_t next_output;
+-- 
+2.55.0
+

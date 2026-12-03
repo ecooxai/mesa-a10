@@ -53,6 +53,7 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
 {
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
       return 1u;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
@@ -119,6 +120,25 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                           &pool->result_buffer);
 }
 
+static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
+                                               struct pvr_query_pool *pool)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   const uint64_t alloc_size = (uint64_t)pool->query_count * sizeof(uint64_t);
+
+   pool->result_elem_stride = sizeof(uint64_t);
+
+   if (alloc_size > UINT32_MAX)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   return pvr_bo_suballoc(&device->suballoc_general,
+                          alloc_size,
+                          cache_line_size,
+                          true,
+                          &pool->result_buffer);
+}
+
 static VkResult pvr_query_pool_setup(struct pvr_device *device,
                                      struct pvr_query_pool *pool)
 {
@@ -139,6 +159,9 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      return pvr_timestamp_query_pool_setup(device, pool);
 
    default:
       UNREACHABLE("Unsupported query type");
@@ -169,6 +192,10 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       pvr_xfb_query_pool_cleanup(pool);
+      break;
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      pvr_bo_suballoc_free(pool->result_buffer);
       break;
 
    default:
@@ -427,6 +454,13 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
          pvr_xfb_query_pool_get_result(device, pool, query_idx, &count);
          break;
 
+      case VK_QUERY_TYPE_TIMESTAMP: {
+         const volatile uint64_t *timestamps =
+            pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         count = timestamps[query_idx];
+         break;
+      }
+
       default:
          UNREACHABLE("Unsupported query type");
       }
@@ -464,4 +498,8 @@ void pvr_ResetQueryPool(VkDevice _device,
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
 
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
+   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+      uint64_t *timestamps = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      memset(timestamps + firstQuery, 0, sizeof(uint64_t) * queryCount);
+   }
 }

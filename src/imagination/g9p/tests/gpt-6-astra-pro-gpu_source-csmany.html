@@ -1,0 +1,243 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>RUN csmany</title>
+<style>body{font:15px monospace;background:#e6f3ff;color:#10263a;margin:24px}pre{white-space:pre-wrap}</style>
+<h1>G9P compute buffer readback</h1>
+<p>One fixed-size output buffer, optional uniform buffers, and bounded local-size/workgroup variants. Results are exact readbacks, not a frame-rate benchmark.</p>
+<pre id="log"></pre>
+<script>
+'use strict';
+(() => {
+  const query = new URLSearchParams(location.search);
+  const report = window.__csmany = {status: 'RUN', case: null, rounds: [], errors: []};
+  const started = performance.now();
+  const log = message => {
+    console.log(message);
+    document.getElementById('log').append(document.createTextNode(message + '\n'));
+  };
+  const option = (name, fallback, minimum, maximum) => {
+    const text = query.get(name) ?? String(fallback);
+    if (!/^\d+$/.test(text) || Number(text) < minimum || Number(text) > maximum)
+      throw new Error(`Invalid ${name}: ${text}; range ${minimum}..${maximum}`);
+    return Number(text);
+  };
+  let device;
+  let ended = false;
+  let stopTimer;
+  let rejectAbort;
+  const allocations = [];
+  const abort = new Promise((_, reject) => { rejectAbort = reject; });
+  const ensureActive = () => {
+    if (ended) {
+      if (device) device.destroy();
+      throw new Error('Case already ended');
+    }
+  };
+  const buffer = descriptor => {
+    const result = device.createBuffer(descriptor);
+    allocations.push(result);
+    return result;
+  };
+  const fail = error => {
+    if (!ended) rejectAbort(error instanceof Error ? error : new Error(String(error)));
+  };
+  async function run() {
+    const uniforms = option('ub', 0, 0, 11);
+    const repeats = option('repeats', 1, 1, 64);
+    const timeoutMs = option('timeout_ms', 25000, 1000, 45000);
+    const variant = query.get('variant') ?? 'baseline';
+    if (!['baseline', 'ids'].includes(variant)) throw new Error(`Invalid variant: ${variant}`);
+    const empty = query.get('empty') ?? 'none';
+    if (!['none', 'same-pass', 'separate'].includes(empty)) throw new Error(`Invalid empty: ${empty}`);
+    const localSize = option('local_size', 1, 1, 64);
+    if (![1, 64].includes(localSize)) throw new Error('local_size must be 1 or 64');
+    const groups = option('groups', 1, 1, 64);
+    if (variant === 'baseline' && (localSize !== 1 || groups !== 1))
+      throw new Error('Use variant=ids for local-size or multiple-workgroup cases');
+    const invocationCount = localSize * groups;
+    const words = variant === 'baseline' ? 16 : invocationCount * 4;
+    const expectedSlots = uniforms + 1; // Every uniform address plus output address.
+    report.case = {
+      variant, empty, submissionsPerRound: empty === 'separate' ? 2 : 1,
+      uniformBuffers: uniforms, outputStorageBuffers: 1,
+      expectedDriverBufferSlots: expectedSlots,
+      expectedCommonDwords: 2 * expectedSlots + 1,
+      expectedBindingDmas: expectedSlots + 1, // Final DMA loads the thread count.
+      outputWords: words, invocationCount, repeats, timeoutMs,
+      workgroupSize: [localSize, 1, 1], dispatchWorkgroups: [groups, 1, 1]
+    };
+    log('CASE ' + JSON.stringify(report.case));
+    log('Expected driver counts exclude an absent push-constant/buffer-size/num-workgroups slot. Compare the observed G9P_PIPELOG buffers/common_dwords fields; report any difference.');
+    stopTimer = setTimeout(() => fail(new Error(`TIMEOUT after ${timeoutMs} ms`)), timeoutMs);
+    if (!navigator.gpu) throw new Error('WebGPU unavailable');
+    const adapter = await navigator.gpu.requestAdapter({featureLevel: 'compatibility'});
+    ensureActive();
+    if (!adapter) throw new Error('No compatibility adapter');
+    const info = adapter.info;
+    report.adapter = info ? {vendor: info.vendor, architecture: info.architecture,
+      device: info.device, description: info.description} : {};
+    report.limits = {
+      maxUniformBuffersPerShaderStage: adapter.limits.maxUniformBuffersPerShaderStage,
+      maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+      maxBindingsPerBindGroup: adapter.limits.maxBindingsPerBindGroup,
+      maxComputeWorkgroupSizeX: adapter.limits.maxComputeWorkgroupSizeX,
+      maxComputeInvocationsPerWorkgroup: adapter.limits.maxComputeInvocationsPerWorkgroup,
+      maxComputeWorkgroupsPerDimension: adapter.limits.maxComputeWorkgroupsPerDimension
+    };
+    log('ADAPTER ' + JSON.stringify(report.adapter));
+    log('LIMITS ' + JSON.stringify(report.limits));
+    if (uniforms > report.limits.maxUniformBuffersPerShaderStage ||
+        report.limits.maxStorageBuffersPerShaderStage < 1 ||
+        expectedSlots > report.limits.maxBindingsPerBindGroup)
+      throw new Error('Requested case exceeds adapter binding limits');
+    if (localSize > report.limits.maxComputeWorkgroupSizeX ||
+        localSize > report.limits.maxComputeInvocationsPerWorkgroup ||
+        groups > report.limits.maxComputeWorkgroupsPerDimension)
+      throw new Error('Requested case exceeds adapter dispatch limits');
+    device = await adapter.requestDevice({requiredLimits: {
+      maxUniformBuffersPerShaderStage: uniforms,
+      maxStorageBuffersPerShaderStage: 1,
+      maxBindingsPerBindGroup: expectedSlots
+    }});
+    ensureActive();
+    device.lost.then(info => fail(new Error(`DEVICE_LOST ${info.reason}: ${info.message}`)));
+    device.addEventListener('uncapturederror', event => {
+      report.errors.push(event.error.message);
+      fail(new Error('UNCAPTURED ' + event.error.message));
+    });
+    let declarations = '';
+    let additions = '';
+    for (let b = 0; b < uniforms; b++) {
+      declarations += `@group(0) @binding(${b}) var<uniform> u${b}: vec4u;\n`;
+      additions += `s = s + u${b}.x * 3u + u${b}.y * 5u + u${b}.z * 7u + u${b}.w * 11u;\n`;
+    }
+    const writes = variant === 'baseline' ? Array.from({length: words}, (_, i) =>
+      `out.words[${i}u] = s ^ 0x${(Math.imul(0x9e3779b9, i + 1) >>> 0).toString(16)}u;`).join('\n') : `
+  let index = global.x * 4u;
+  out.words[index] = s ^ ((global.x + 1u) * 0x9e3779b9u);
+  out.words[index + 1u] = global.x;
+  out.words[index + 2u] = local.x;
+  out.words[index + 3u] = group.x;`;
+    // The baseline preserves constant indices and no invocation builtins.
+    // The ids variant writes four disjoint words per invocation and checks
+    // all three IDs, without shared memory, loops, atomics or num_workgroups.
+    const parameters = variant === 'baseline' ? '' :
+      '@builtin(global_invocation_id) global: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(workgroup_id) group: vec3u';
+    const code = `${declarations}
+struct Output { words: array<u32, ${words}> }
+@group(0) @binding(${uniforms}) var<storage, read_write> out: Output;
+@compute @workgroup_size(${localSize}) fn main(${parameters}) {
+  var s = 0x01234567u;
+  ${additions}
+  ${writes}
+}`;
+    const module = device.createShaderModule({label: 'csmany-fixed-readback', code});
+    const compilation = await module.getCompilationInfo();
+    ensureActive();
+    for (const message of compilation.messages) log(`WGSL ${message.type}: ${message.message}`);
+    if (compilation.messages.some(message => message.type === 'error'))
+      throw new Error('WGSL compilation failed');
+    const pipeline = await device.createComputePipelineAsync({layout: 'auto',
+      compute: {module, entryPoint: 'main'}});
+    ensureActive();
+    let emptyPipeline;
+    if (empty !== 'none') {
+      const emptyModule = device.createShaderModule({label: 'csmany-empty-local1',
+        code: '@compute @workgroup_size(1) fn main() {}'});
+      emptyPipeline = await device.createComputePipelineAsync({layout: 'auto',
+        compute: {module: emptyModule, entryPoint: 'main'}});
+      ensureActive();
+    }
+    const inputs = Array.from({length: uniforms}, (_, b) => buffer({label: `uniform-${b}`,
+      size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST}));
+    const output = buffer({label: 'compute-output', size: words * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+    const readback = buffer({label: 'readback', size: words * 4,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    const bindings = inputs.map((input, binding) => ({binding, resource: {buffer: input}}));
+    bindings.push({binding: uniforms, resource: {buffer: output}});
+    const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: bindings});
+    for (let round = 0; round < repeats; round++) {
+      ensureActive();
+      const roundStart = performance.now();
+      let sum = 0x01234567;
+      for (let b = 0; b < uniforms; b++) {
+        const values = new Uint32Array([0x100 + b + round * 17,
+          0x200 + b * 3 + round * 19, 0x300 + b * 5 + round * 23,
+          0x400 + b * 7 + round * 29]);
+        for (let c = 0; c < 4; c++) sum = (sum + Math.imul(values[c], [3, 5, 7, 11][c])) >>> 0;
+        device.queue.writeBuffer(inputs[b], 0, values);
+      }
+      const expected = new Uint32Array(words);
+      if (variant === 'baseline') {
+        for (let i = 0; i < words; i++)
+          expected[i] = (sum ^ Math.imul(0x9e3779b9, i + 1)) >>> 0;
+      } else {
+        for (let global = 0; global < invocationCount; global++) {
+          const index = global * 4;
+          expected[index] = (sum ^ Math.imul(0x9e3779b9, global + 1)) >>> 0;
+          expected[index + 1] = global;
+          expected[index + 2] = global % localSize;
+          expected[index + 3] = Math.floor(global / localSize);
+        }
+      }
+      // Poison each output with its exact complement before every submission.
+      // A stale/omitted dispatch therefore cannot pass, even with zero uniforms.
+      device.queue.writeBuffer(output, 0, expected.map(value => ~value));
+      let encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(groups);
+      if (empty === 'same-pass') {
+        pass.setPipeline(emptyPipeline);
+        pass.dispatchWorkgroups(1);
+      }
+      pass.end();
+      let firstSubmissionDurationMs = null;
+      if (empty === 'separate') {
+        device.queue.submit([encoder.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        ensureActive();
+        firstSubmissionDurationMs = Math.round((performance.now() - roundStart) * 1000) / 1000;
+        log('FIRST_SUBMISSION ' + JSON.stringify({round, durationMs: firstSubmissionDurationMs}));
+        encoder = device.createCommandEncoder();
+        const emptyPass = encoder.beginComputePass();
+        emptyPass.setPipeline(emptyPipeline);
+        emptyPass.dispatchWorkgroups(1);
+        emptyPass.end();
+      }
+      encoder.copyBufferToBuffer(output, 0, readback, 0, words * 4);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      ensureActive();
+      const actual = new Uint32Array(readback.getMappedRange());
+      const mismatches = [];
+      for (let i = 0; i < words; i++) {
+        if (actual[i] !== expected[i]) mismatches.push({index: i, actual: actual[i], expected: expected[i]});
+      }
+      readback.unmap();
+      const result = {round, firstSubmissionDurationMs,
+        durationMs: Math.round((performance.now() - roundStart) * 1000) / 1000,
+        mismatches: mismatches.length, checkedWords: words, firstMismatch: mismatches[0] ?? null};
+      report.rounds.push(result);
+      log('READBACK ' + JSON.stringify(result));
+      if (mismatches.length) throw new Error(`Readback mismatch in round ${round}`);
+    }
+  }
+  Promise.race([run(), abort]).then(() => {
+    report.status = 'PASS';
+  }, error => {
+    report.status = 'FAIL';
+    report.error = String(error);
+  }).finally(() => {
+    ended = true;
+    clearTimeout(stopTimer);
+    report.durationMs = Math.round((performance.now() - started) * 1000) / 1000;
+    for (const allocation of allocations) allocation.destroy();
+    if (device) device.destroy();
+    document.title = `${report.status} csmany empty=${report.case?.empty ?? '?'} ${report.case?.variant ?? '?'} local=${report.case?.workgroupSize[0] ?? '?'} groups=${report.case?.dispatchWorkgroups[0] ?? '?'} ub=${report.case?.uniformBuffers ?? '?'} slots=${report.case?.expectedDriverBufferSlots ?? '?'} rounds=${report.rounds.length}/${report.case?.repeats ?? '?'}`;
+    log('RESULT ' + JSON.stringify(report));
+  });
+})();
+</script>

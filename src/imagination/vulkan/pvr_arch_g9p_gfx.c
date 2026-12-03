@@ -27,11 +27,16 @@
 #include "util/u_atomic.h"
 #include "util/format/u_format.h"
 #include "util/ralloc.h"
+#include "util/blob.h"
+#include "util/os_time.h"
+#include "util/hash_table.h"
+#include "nir_serialize.h"
 
 #include "g9p_cdm.h"
 #include "g9p_compile.h"
 #include "g9p_formats.h"
 #include "util/half_float.h"
+#include "util/u_call_once.h"
 #include "g9p_isa.h"
 
 #include "pvr_bo.h"
@@ -39,6 +44,7 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_descriptor_set.h"
+#include "pvr_sampler.h"
 #include "pvr_device.h"
 #include "pvr_g9p.h"
 #include "pvr_hw_pass.h"
@@ -47,6 +53,10 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
+#include "pvr_descriptor_set.h"
+#include "vk_nir_convert_ycbcr.h"
+#include "vk_pipeline_layout.h"
+#include "vk_ycbcr_conversion.h"
 
 static_assert(ARRAY_SIZE(((struct pvr_g9p_graphics_state *)0)->buffers) == G9P_MAX_BUFFERS &&
                  ARRAY_SIZE(((struct pvr_g9p_graphics_state *)0)->fs_buffers) == G9P_MAX_BUFFERS,
@@ -69,6 +79,56 @@ dumping(void)
    if (on < 0)
       on = getenv("G9P_DUMP") != NULL;
    return on;
+}
+
+/*
+ * Debug variables the draw path reads: looked up once per process, not per
+ * draw (getenv() walks the whole environment; a few per draw were a sixth of
+ * the aquarium's 5000-draw recording)
+ */
+struct g9p_draw_env {
+   bool vs_full_instances; /* G9P_VS_FULL_INSTANCES set, G9P_VS_OLD_INSTANCES not */
+   bool has_vs_maxinst;    /* G9P_VS_MAXINST */
+   bool vs_min4;           /* G9P_VS_MIN4 */
+   unsigned vs_maxinst;
+   bool vs_reglog;         /* G9P_VS_REGLOG */
+   bool has_vs_dma_units;  /* G9P_VS_DMA_UNITS */
+   int vs_dma_units;
+   unsigned vs_dma_chunk;  /* G9P_VS_DMA_CHUNK, 64 without it */
+   bool vsu_log;           /* G9P_VSU_LOG */
+   bool dump_full;         /* G9P_DUMP_FULL */
+   bool waitlog;           /* G9P_WAITLOG */
+   bool realign_wait;      /* G9P_REALIGN_WAIT */
+};
+
+static struct g9p_draw_env g9p_env_values;
+
+static void
+g9p_draw_env_init(void)
+{
+   struct g9p_draw_env *e = &g9p_env_values;
+
+   e->vs_full_instances = getenv("G9P_VS_FULL_INSTANCES") && !getenv("G9P_VS_OLD_INSTANCES");
+   e->has_vs_maxinst = getenv("G9P_VS_MAXINST") != NULL;
+   e->vs_min4 = getenv("G9P_VS_MIN4") != NULL;
+   e->vs_maxinst = e->has_vs_maxinst ? (unsigned)atoi(getenv("G9P_VS_MAXINST")) : 0;
+   e->vs_reglog = getenv("G9P_VS_REGLOG") != NULL;
+   e->has_vs_dma_units = getenv("G9P_VS_DMA_UNITS") != NULL;
+   e->vs_dma_units = e->has_vs_dma_units ? atoi(getenv("G9P_VS_DMA_UNITS")) : 0;
+   e->vs_dma_chunk = getenv("G9P_VS_DMA_CHUNK") ? atoi(getenv("G9P_VS_DMA_CHUNK")) : 64;
+   e->vsu_log = getenv("G9P_VSU_LOG") != NULL;
+   e->dump_full = getenv("G9P_DUMP_FULL") != NULL;
+   e->waitlog = getenv("G9P_WAITLOG") != NULL;
+   e->realign_wait = getenv("G9P_REALIGN_WAIT") != NULL;
+}
+
+static const struct g9p_draw_env *
+g9p_env(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+
+   util_call_once(&once, g9p_draw_env_init);
+   return &g9p_env_values;
 }
 
 static void
@@ -287,7 +347,7 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
     * each target's output-half offset from its block in the common store, then one PBE
     * emit per target, a branch to the next 64-byte boundary and the end
     */
-   for (unsigned n = 2; n <= G9P_MAX_TARGETS; n++) {
+   for (unsigned n = 2; n <= G9P_MAX_HW_TARGETS; n++) {
       for (unsigned raw_ms = 0; raw_ms < 2 * BITFIELD_BIT(n); raw_ms++) {
          const unsigned raw = raw_ms & BITFIELD_MASK(n);
          const bool ms = raw_ms >> n;
@@ -454,7 +514,7 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
    }
    pvr_bo_suballoc_free(p->clear_usc);
    pvr_bo_suballoc_free(p->clear_vs_usc);
-   for (unsigned n = 2; n <= G9P_MAX_TARGETS; n++) {
+   for (unsigned n = 2; n <= G9P_MAX_HW_TARGETS; n++) {
       for (unsigned raw = 0; raw < BITFIELD_BIT(n); raw++)
       {
          pvr_bo_suballoc_free(p->eot_mrt_usc[n][raw]);
@@ -534,7 +594,36 @@ g9p_keep_kick(struct pvr_device *device, unsigned words, struct pvr_pds_upload *
    return result;
 }
 
-/* The words before a render's target @first, and all of its targets' words */
+/*
+ * A render's targets are its end-of-tile surfaces by position. The hardware setup also
+ * lists each subpass resolve there, ahead of its source (a resolve destination as
+ * target 0 took the 4-sample store: noise where WebGL drew, ANGLE's antialiased
+ * default framebuffer). G9P has no PBE resolve (no gs_rta_support): every resolve is a
+ * transfer resolve after the job (pvr_resolve_unemitted_resolve_attachments(), which
+ * looks at all the surfaces; colour ones are drawn by the GPU after the render where
+ * g9p_meta_resolve() can, from the stored samples). The stored surfaces first, in their order, the resolves
+ * after them; the count of the stored. Idempotent.
+ */
+static unsigned
+g9p_eot_count(const struct pvr_renderpass_hwsetup_render *hw)
+{
+   struct pvr_renderpass_hwsetup_eot_surface *s = (struct pvr_renderpass_hwsetup_eot_surface *)hw->eot_surfaces;
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < hw->eot_surface_count; i++) {
+      if (s[i].need_resolve)
+         continue;
+      if (i != n) {
+         const struct pvr_renderpass_hwsetup_eot_surface t = s[i];
+
+         memmove(&s[n + 1], &s[n], (i - n) * sizeof(*s));
+         s[n] = t;
+      }
+      n++;
+   }
+   return n;
+}
+
 static const struct pvr_renderpass_hwsetup_render *
 g9p_current_hw_render(const struct pvr_render_pass_info *info);
 
@@ -545,7 +634,7 @@ g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_render
    enum g9p_output outputs[8] = { 0 };
    unsigned present = 0;
 
-   for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, 8); t++) {
+   for (unsigned t = 0; hw && t < MIN2(g9p_eot_count(hw), 8); t++) {
       outputs[t] = g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format);
       present |= BITFIELD_BIT(t);
    }
@@ -592,6 +681,7 @@ PVR_PER_ARCH(g9p_run_fills)(struct pvr_device *device, struct pvr_sub_cmd_gfx *s
    }
 }
 
+/* The words before a render's target @first, and all of its targets' words */
 static unsigned
 g9p_render_words(const struct pvr_render_pass_info *info,
                  const struct pvr_renderpass_hwsetup_render *hw, unsigned first)
@@ -599,7 +689,7 @@ g9p_render_words(const struct pvr_render_pass_info *info,
    const unsigned overflow = g9p_hw_overflow(info, hw);
    unsigned words = 0;
 
-   for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, first); t++) {
+   for (unsigned t = 0; hw && t < MIN2(g9p_eot_count(hw), first); t++) {
       if (!(overflow >> t & 1))
          words += g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
    }
@@ -759,6 +849,131 @@ reads_view_index(nir_shader *nir)
    return false;
 }
 
+/*
+ * Input attachments (subpassLoad) that are colour attachments of the same subpass: that
+ * target's value in the tile, a framebuffer fetch as nir_lower_blend's (lower_fb_fetch_instr()
+ * reads and converts it). Skia's dst reads (uDstTextureInput, a render pass whose one
+ * attachment is input 0 and colour 0) and ANGLE's framebuffer fetch are of this kind; without
+ * it their pipelines failed and Chromium's GPU process went down (the omnibox popup's blends).
+ * Other input attachments (another subpass's output, depth/stencil) stay unsupported.
+ * data: the colour target of each input attachment index, -1 for none.
+ */
+#define G9P_MAX_INPUT_ATTACHMENTS 8
+
+static bool
+lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const int8_t *target = data;
+
+   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   /* not folded yet: the offset is a vector of the coordinate's channels */
+   const nir_scalar ia = nir_scalar_resolved(intr->src[3].ssa, 0);
+   const nir_scalar dx = nir_scalar_resolved(intr->src[1].ssa, 0);
+   const nir_scalar dy = nir_scalar_resolved(intr->src[1].ssa, 1);
+
+   /* subpassLoad's offset is a constant zero; a load at an offset reads another pixel */
+   if (!nir_scalar_is_const(ia) || !nir_scalar_is_const(dx) || !nir_scalar_is_const(dy) ||
+       nir_scalar_as_int(dx) || nir_scalar_as_int(dy))
+      return false;
+   const unsigned index = nir_intrinsic_base(intr) + nir_scalar_as_uint(ia);
+
+   if (index >= G9P_MAX_INPUT_ATTACHMENTS || target[index] < 0)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_io_semantics sem = {
+      .location = FRAG_RESULT_DATA0 + target[index],
+      .num_slots = 1,
+      .fb_fetch_output = true,
+      .fb_fetch_output_coherent = true,
+   };
+   nir_def *v = nir_load_output(b, intr->def.num_components, 32, nir_imm_int(b, 0), .base = 0,
+                                .component = 0, .dest_type = nir_intrinsic_dest_type(intr),
+                                .io_semantics = sem);
+
+   nir_def_replace(&intr->def, v);
+   b->shader->info.fs.uses_fbfetch_output = true;
+   return true;
+}
+
+static void
+lower_input_attachments(const VkGraphicsPipelineCreateInfo *create_info, nir_shader *fs)
+{
+   int8_t target[G9P_MAX_INPUT_ATTACHMENTS];
+
+   if (!create_info->renderPass)
+      return;
+   VK_FROM_HANDLE(pvr_render_pass, pass, create_info->renderPass);
+
+   if (create_info->subpass >= pass->subpass_count)
+      return;
+   const struct pvr_render_subpass *subpass = &pass->subpasses[create_info->subpass];
+
+   memset(target, -1, sizeof(target));
+   for (unsigned i = 0; i < MIN2(subpass->input_count, G9P_MAX_INPUT_ATTACHMENTS); i++) {
+      const uint32_t a = subpass->input_attachments[i].attachment_idx;
+
+      if (a == VK_ATTACHMENT_UNUSED)
+         continue;
+      for (unsigned c = 0; c < MIN2(subpass->color_count, G9P_MAX_TARGETS); c++) {
+         if (subpass->color_attachments[c] == a) {
+            target[i] = c;
+            break;
+         }
+      }
+   }
+   NIR_PASS(_, fs, nir_shader_intrinsics_pass, lower_input_attachment_fetch,
+            nir_metadata_control_flow, target);
+}
+
+/*
+ * G9P_STUB=HASH[,HASH..] (debugging hangs): those shaders (G9P_PIPELOG hashes) are cut down
+ * before the backend, G9P_STUB_MODE=empty (default): no code at all; nostore: no storage
+ * stores or atomics (an atomic's result is undefined)
+ */
+static void
+g9p_stub_shader(nir_shader *nir, uint32_t hash)
+{
+   const char *list = getenv("G9P_STUB"), *mode = getenv("G9P_STUB_MODE");
+   char want[16];
+
+   snprintf(want, sizeof(want), "%08x", hash);
+   if (!list || !strstr(list, want))
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   fprintf(stderr, "g9p: stub %s %s\n", want, mode ? mode : "empty");
+   if (!mode || !strcmp(mode, "empty")) {
+      nir_cf_list body;
+
+      nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+      nir_cf_delete(&body);
+   } else {
+      nir_foreach_block_safe(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_ssbo_atomic ||
+                intr->intrinsic == nir_intrinsic_ssbo_atomic_swap) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_rewrite_uses(&intr->def, nir_undef(&b, 1, intr->def.bit_size));
+               nir_instr_remove(instr);
+            } else if (intr->intrinsic == nir_intrinsic_store_ssbo) {
+               nir_instr_remove(instr);
+            }
+         }
+      }
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   nir_opt_dce(nir);
+}
+
+/* G9P_PIPELOG: hashes of the last fragment [0] and vertex [1] shader compiled by this thread */
+static __thread uint32_t g9p_pipelog_hash[2];
+/* G9P_PIPELOG: their backend compile times (us) */
+static __thread int64_t g9p_pipelog_us[2];
+
 static VkResult
 compile_stage(struct pvr_device *device, nir_shader *nir,
               const VkPipelineShaderStageCreateInfo *stage,
@@ -770,33 +985,54 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    /* G9P_CAPTURE: the shader as the backend got it, kept for a refusal (g9p_replay) */
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
 
+   /* G9P_PIPELOG: the hash G9P_CAPTURE names this shader's file with */
+   if (getenv("G9P_PIPELOG") || getenv("G9P_STUB") || getenv("G9P_SKIP")) {
+      struct blob blob;
+
+      blob_init(&blob);
+      nir_serialize(&blob, nir, false);
+      g9p_pipelog_hash[stage->stage == VK_SHADER_STAGE_VERTEX_BIT] =
+         blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size);
+      blob_finish(&blob);
+      g9p_stub_shader(nir, g9p_pipelog_hash[stage->stage == VK_SHADER_STAGE_VERTEX_BIT]);
+      if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: stage %s %08x start\n", stage->stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "fs",
+              g9p_pipelog_hash[stage->stage == VK_SHADER_STAGE_VERTEX_BIT]);
+   }
+
+   const int64_t t0 = os_time_get_nano();
+   struct g9p_capture_args args = {
+      .stage = nir->info.stage,
+      .frag_coord_slot = frag_coord_slot,
+      .point_coord = point_coord,
+      .point_size = point_size,
+      .has_blend = blend != NULL,
+      .has_coverage = coverage != NULL,
+   };
+
+   if (attribs)
+      memcpy(args.attribs, attribs, sizeof(args.attribs));
+   if (blend)
+      args.blend = *blend;
+   if (coverage)
+      args.coverage = *coverage;
+   if (targets)
+      memcpy(args.targets, targets, sizeof(args.targets));
+   /* G9P_CAPTURE_PRE (with G9P_CAPTURE): every shader before it compiles (one that never finishes) */
+   if (capture && getenv("G9P_CAPTURE_PRE"))
+      g9p_capture_failure(capture, &args);
+
    if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
                               mem_ctx);
    else
       ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, out, mem_ctx);
+   g9p_pipelog_us[stage->stage == VK_SHADER_STAGE_VERTEX_BIT] = (os_time_get_nano() - t0) / 1000;
    /* G9P_CAPTURE_REGS=N: also the shaders that compiled to N registers or more */
    if (ok && capture && getenv("G9P_CAPTURE_REGS") &&
        out->num_regs >= (unsigned)atoi(getenv("G9P_CAPTURE_REGS")))
       ok = false, capture_ok = true;
    if (!ok && capture) {
-      struct g9p_capture_args args = {
-         .stage = capture->info.stage,
-         .frag_coord_slot = frag_coord_slot,
-         .point_coord = point_coord,
-         .point_size = point_size,
-         .has_blend = blend != NULL,
-         .has_coverage = coverage != NULL,
-      };
-
-      if (attribs)
-         memcpy(args.attribs, attribs, sizeof(args.attribs));
-      if (blend)
-         args.blend = *blend;
-      if (coverage)
-         args.coverage = *coverage;
-      if (targets)
-         memcpy(args.targets, targets, sizeof(args.targets));
       g9p_capture_failure(capture, &args);
       ok = capture_ok;
    }
@@ -813,11 +1049,14 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
  * them, in both stages' locations. Returns whether the last varying has W, which wants
  * the same gap before gl_FragCoord's. Not with transform feedback, whose layout names
  * the locations.
+ * A flat varying in the first slot spoils the iterates of the varyings after it (their
+ * values come out divided by its first component, with W or without: Skia's flat colour
+ * at location 0 before its gradient coordinates): slot 0 is left unused then.
  */
 static bool
 g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
 {
-   bool with_w[G9P_MAX_VARYINGS], used[G9P_MAX_VARYINGS] = { 0 };
+   bool with_w[G9P_MAX_VARYINGS], used[G9P_MAX_VARYINGS] = { 0 }, flat[G9P_MAX_VARYINGS] = { 0 };
    unsigned shift[G9P_MAX_VARYINGS];
    bool prev = false;
 
@@ -835,6 +1074,8 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
       for (unsigned s = first; s < MIN2(first + n, G9P_MAX_VARYINGS); s++) {
          with_w[s] = w;
          used[s] = true;
+         flat[s] = var->data.interpolation == INTERP_MODE_FLAT ||
+                   glsl_type_is_integer(glsl_without_array(var->type));
       }
    }
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
@@ -848,6 +1089,16 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
    }
    unsigned gap = 0;
 
+   if (vs->xfb_info)
+      return false;
+   if (used[0] && flat[0] && !getenv("G9P_NO_FLAT_GAP")) {
+      unsigned last = 0;
+
+      for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++)
+         last = used[s] ? s : last;
+      /* room for the shift (the gaps below add to it) */
+      gap = last + 1 < G9P_MAX_VARYINGS;
+   }
    for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++) {
       if (used[s]) {
          gap += prev && !with_w[s];
@@ -855,8 +1106,6 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
       }
       shift[s] = gap;
    }
-   if (vs->xfb_info)
-      return false;
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location - VARYING_SLOT_VAR0 < G9P_MAX_VARYINGS)
          var->data.location += shift[var->data.location - VARYING_SLOT_VAR0];
@@ -929,6 +1178,29 @@ upload_varyings(struct pvr_device *device, struct pvr_g9p_graphics_state *state,
    return VK_SUCCESS;
 }
 
+/* A binding's immutable sampler's YCbCr conversion (pvr_arch_pipeline.c's lookup_ycbcr_conversion()) */
+static const struct vk_ycbcr_conversion_state *
+g9p_ycbcr_lookup(const void *data, uint32_t set, uint32_t binding, uint32_t array_index)
+{
+   const struct vk_pipeline_layout *layout = data;
+
+   if (!layout || set >= layout->set_count || !layout->set_layouts[set])
+      return NULL;
+   const struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+
+   if (binding >= set_layout->binding_count)
+      return NULL;
+   const struct pvr_descriptor_set_layout_binding *b = &set_layout->bindings[binding];
+
+   if (!b->immutable_samplers || !b->immutable_sampler_count)
+      return NULL;
+   const struct pvr_sampler *sampler =
+      b->immutable_samplers[MIN2(array_index, b->immutable_sampler_count - 1)];
+
+   return sampler && sampler->vk.ycbcr_conversion ? &sampler->vk.ycbcr_conversion->state : NULL;
+}
+
 static VkResult
 g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *create_info,
                   struct pvr_graphics_pipeline *pipeline,
@@ -986,6 +1258,12 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
             .offset = a->offset,
             .format = vk_format_to_pipe_format(a->format),
          };
+         /* G9P_ATTRLOG (diagnosis): each pipeline's vertex attributes */
+         if (getenv("G9P_ATTRLOG"))
+            fprintf(stderr, "g9p: pipeline %u attrib %u: %s binding %u offset %u stride %u%s divisor %u\n",
+                    state->id, loc, vk_Format_to_str(a->format), a->binding, a->offset,
+                    b->stride, b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? " instance" : "",
+                    b->divisor);
       }
    }
 
@@ -1004,6 +1282,14 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
             nir_print_shader(fs_nir, stderr);
       if (result != VK_SUCCESS)
          goto out;
+      lower_input_attachments(create_info, fs_nir);
+      {
+         /* YCbCr samplers: a sample per plane and the conversion in the shader */
+         VK_FROM_HANDLE(vk_pipeline_layout, layout, create_info->layout);
+
+         NIR_PASS(_, vs_nir, nir_vk_lower_ycbcr_tex, g9p_ycbcr_lookup, layout);
+         NIR_PASS(_, fs_nir, nir_vk_lower_ycbcr_tex, g9p_ycbcr_lookup, layout);
+      }
       vs_xfb = vs_nir->xfb_info;
       if (seamful) {
          g9p_lower_cubes_seamful(vs_nir, mag_at_half);
@@ -1065,7 +1351,10 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          targets[t].write_mask = vk_state->cb->attachments[t].write_mask;
       }
       /* no attachment: as for BGRA8, the first target's programs stay valid */
-      if (!targets[0].present && !targets[1].present && !targets[2].present && !targets[3].present)
+      bool any_target = false;
+      for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
+         any_target |= targets[t].present;
+      if (!any_target)
          targets[0] = (struct g9p_target){ true, G9P_OUTPUT_HALF2, false, false };
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
                              blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets, &fs, false,
@@ -1084,6 +1373,19 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    }
    if (result != VK_SUCCESS)
       goto out;
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: pipeline %u vs %08x fs %08x vs regs %u fs regs %u vs %" PRId64 " us fs %" PRId64 " us\n",
+              state->id, g9p_pipelog_hash[1], g9p_pipelog_hash[0], vs.num_regs, fs.num_regs,
+              g9p_pipelog_us[1], g9p_pipelog_us[0]);
+   if (getenv("G9P_SKIP")) {
+      char vh[16], fh[16];
+
+      snprintf(vh, sizeof(vh), "%08x", g9p_pipelog_hash[1]);
+      snprintf(fh, sizeof(fh), "%08x", g9p_pipelog_hash[0]);
+      state->g9p_skip = strstr(getenv("G9P_SKIP"), vh) || strstr(getenv("G9P_SKIP"), fh);
+      if (state->g9p_skip)
+         fprintf(stderr, "g9p: skip pipeline %u vs %s fs %s\n", state->id, vh, fh);
+   }
    if (fs.num_varyings > vs.num_varyings) {
       result = g9p_error(device,
                          "G9P: the fragment shader reads varyings the vertex shader "
@@ -1113,6 +1415,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       state->textures[i].sampler_set = fs.textures[i].sampler_set;
       state->textures[i].sampler_binding = fs.textures[i].sampler_binding;
       state->textures[i].sampler_index = fs.textures[i].sampler_index;
+      state->textures[i].plane = fs.textures[i].plane;
    }
    state->vs_num_textures = vs.num_textures;
    {
@@ -1165,6 +1468,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       state->vs_textures[i].sampler_set = vs.textures[i].sampler_set;
       state->vs_textures[i].sampler_binding = vs.textures[i].sampler_binding;
       state->vs_textures[i].sampler_index = vs.textures[i].sampler_index;
+      state->vs_textures[i].plane = vs.textures[i].plane;
    }
 
    result = pvr_gpu_upload_usc(device, vs.code, vs.code_size, 64, &state->vs_bo);
@@ -1193,6 +1497,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    state->straight_samples = fs.straight_samples;
    state->writes_coverage = fs.writes_coverage;
    state->uses_fbfetch = fs.uses_fbfetch;
+   state->fs_output_words = fs.output_words;
    /*
     * Whole blocks of 4: 17 and 18 registers drew wrong values with the field
     * in VDM_STATE5 covering them, 20 did not (dEQP vertex shaders).
@@ -1272,8 +1577,16 @@ PVR_PER_ARCH(g9p_graphics_pipeline_compile)(struct pvr_device *device,
 {
    struct pvr_g9p_graphics_state *state = &pipeline->g9p;
    bool has_cube = false;
+   const int64_t t0 = os_time_get_nano();
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: pipeline start %p\n", (void *)pipeline);
    VkResult result = g9p_compile_state(device, create_info, pipeline, vk_state, state, false,
                                        false, &has_cube);
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: pipeline %p id %u total %" PRId64 " us%s\n", (void *)pipeline, state->id,
+              (os_time_get_nano() - t0) / 1000, result == VK_SUCCESS ? "" : " FAILED");
 
    if (result != VK_SUCCESS || !has_cube)
       return result;
@@ -1427,6 +1740,17 @@ tex_sampler_at(const struct pvr_descriptor_state *desc, unsigned set_idx, unsign
    return set;
 }
 
+/*
+ * Where a combined image sampler descriptor keeps a plane's texture state: plane 0's is the
+ * image's own, plane 1's of a YCbCr view the sampler's gather words, which G9P doesn't use
+ * (pvr_arch_descriptor_set.c write_image_sampler())
+ */
+static inline unsigned
+g9p_plane_state_offset(unsigned plane)
+{
+   return plane ? offsetof(struct pvr_combined_image_sampler_descriptor, sampler.gather_words) : 0;
+}
+
 #define TEX_SAMPLER_AT(desc, tex, offset)                                                  \
    tex_sampler_at(desc, (tex).set, (tex).binding, (tex).index, (tex).sampler_set,         \
                   (tex).sampler_binding, (tex).sampler_index, offset)
@@ -1541,11 +1865,13 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
    }
 
    /*
-    * Many textures: their states and samplers in one table, one DMA, which leaves the
-    * program room for a shader's uniform runs (g9p_compile_fragment())
+    * Texture states and samplers in one table, one DMA, leaving the PDS constant
+    * register bank for the shader's uniform runs (g9p_compile_fragment()).
     */
    uint32_t table[10 * G9P_MAX_TEXTURES] = { 0 };
-   const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM;
+   /* or when their three DMAs each would take the program past its data (G9P_PDS_MAX_DMAS) */
+   const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM ||
+                          n + 3 * state->num_textures > G9P_PDS_MAX_DMAS;
 
    for (unsigned t = 0; t < state->num_textures; t++) {
       const struct pvr_descriptor_set *set = desc->sets[state->textures[t].set];
@@ -1554,7 +1880,8 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
       if (set) {
          const struct pvr_descriptor_set_layout_binding *b =
             &set->layout->bindings[state->textures[t].binding];
-         const unsigned offset = b->offset + state->textures[t].index * b->stride;
+         const unsigned offset = b->offset + state->textures[t].index * b->stride +
+                                 g9p_plane_state_offset(state->textures[t].plane);
 
          addr = set->dev_addr.addr + offset;
          if (set->mapping)
@@ -1578,7 +1905,8 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
          if (set && set->mapping) {
             const struct pvr_descriptor_set_layout_binding *b =
                &set->layout->bindings[state->textures[t].binding];
-            const uint8_t *d = (const uint8_t *)set->mapping + b->offset + state->textures[t].index * b->stride;
+            const uint8_t *d = (const uint8_t *)set->mapping + b->offset + state->textures[t].index * b->stride +
+                               g9p_plane_state_offset(state->textures[t].plane);
 
             unsigned so = 0;
             const struct pvr_descriptor_set *ss = TEX_SAMPLER_AT(desc, state->textures[t], &so);
@@ -1626,6 +1954,14 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
       src[n] = p->zeros->dev_addr.addr;
       ctrl[n++] = doutd_ctrl(0, 1, false);
    }
+   if (n > G9P_FS_MAX_DMAS)
+      return g9p_error(cmd_buffer->device,
+                       "G9P: fragment uniform program needs %u DMAs (maximum %u)",
+                       n, G9P_FS_MAX_DMAS);
+
+   if (n > G9P_PDS_MAX_DMAS)
+      mesa_logw_once("G9P: a fragment shader's common store takes %u DMAs, over %u: the "
+                     "fragment job will hang", n, G9P_PDS_MAX_DMAS);
    /* data: the source addresses, then the control words; one DOUTD each */
    ctrl[n - 1] |= BITFIELD_BIT(31);
    for (unsigned i = 0; i < n; i++) {
@@ -1744,7 +2080,7 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
 
    if (!src)
       return VK_SUCCESS; /* not mapped: as it is */
-   if (getenv("G9P_WAITLOG"))
+   if (g9p_env()->waitlog)
       fprintf(stderr, "g9p: realign addr 0x%" PRIx64 " stride %u size %" PRIu64 " copy %" PRIu64 "\n",
               vb->buffer->dev_addr.addr + vb->offset, stride, size, copy_size);
    dst = calloc(1, copy_size);
@@ -1763,7 +2099,7 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
       .count = count,
       .stride = stride,
       .new_stride = new_stride,
-      .gpu_written = vb->buffer->g9p_gpu_written || getenv("G9P_REALIGN_WAIT"),
+      .gpu_written = vb->buffer->g9p_gpu_written || g9p_env()->realign_wait,
    };
 
    /* a secondary's render joins its primary's job: no list of its own there */
@@ -1890,6 +2226,48 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
          if (result != VK_SUCCESS)
             return result;
          addrs[k] = vbo->dev_addr.addr;
+      } else if (binding & G9P_BINDING_ADDR) {
+         /*
+          * A fragment shader's load at a dynamic offset: a two-dword "buffer" holding the
+          * binding's address, which the shader loads through (g9p_compile.c emit_mem())
+          */
+         const struct pvr_descriptor_set *ds = cs->gfx_desc_state.sets[set];
+         uint64_t addr = 0;
+         struct pvr_suballoc_bo *abo;
+
+         if (ds && ds->layout)
+            addr = descriptor_buffer_addr(ds, binding & ~G9P_BINDING_ADDR);
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, &addr, sizeof(addr), &abo);
+         if (result != VK_SUCCESS)
+            return result;
+         addrs[k] = abo->dev_addr.addr;
+      } else if (binding & G9P_BINDING_SIZE) {
+         /*
+          * get_ssbo_size in a vertex or fragment shader: a one-dword "buffer" with the
+          * binding's range, which the shader reads as dword 0 (g9p_compile.c)
+          */
+         const struct pvr_descriptor_set *ds = cs->gfx_desc_state.sets[set];
+         const unsigned b = binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
+         const unsigned element = (binding & ~G9P_BINDING_SIZE) >> G9P_BINDING_ELEMENT_SHIFT;
+         uint32_t size[2] = { 0, 0 };
+         struct pvr_suballoc_bo *sbo;
+
+         if (ds && ds->layout && b < ds->layout->binding_count) {
+            const struct pvr_descriptor_set_layout_binding *lb = &ds->layout->bindings[b];
+            bool dynamic;
+
+            if (!pvr_descriptor_set_dynamic_slot(ds, b, element, true, size, &dynamic))
+               size[0] = 0;
+            else if (!dynamic && ds->mapping)
+               size[0] = ((const struct pvr_buffer_descriptor *)((const uint8_t *)ds->mapping +
+                                                                 lb->offset +
+                                                                 element * lb->stride))
+                            ->size;
+         }
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, size, sizeof(size), &sbo);
+         if (result != VK_SUCCESS)
+            return result;
+         addrs[k] = sbo->dev_addr.addr;
       } else {
          const struct pvr_descriptor_set *ds = cs->gfx_desc_state.sets[set];
 
@@ -1902,7 +2280,7 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
             /* G9P_DUMP_FULL: whole buffers (128 dwords), for replaying a draw */
             if (v)
                dump32(stage == PVR_STAGE_ALLOCATION_FRAGMENT ? "fs buffer" : "vs buffer",
-                      addrs[k], v, getenv("G9P_DUMP_FULL") ? 128 : 16);
+                      addrs[k], v, g9p_env()->dump_full ? 128 : 16);
          }
       }
    }
@@ -2037,8 +2415,20 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
    for (unsigned k = 0; k < state->num_buffers; k++) {
       if (!state->vs_buf_dwords[k])
          continue;
-      /* in chunks: one DOUTD of 129 dwords left the vertex uniforms wrong (dEQP ubo) */
-      const unsigned chunk = getenv("G9P_VS_DMA_CHUNK") ? atoi(getenv("G9P_VS_DMA_CHUNK")) : 64;
+      /*
+       * in chunks: one DOUTD of 129 dwords left the vertex uniforms wrong (dEQP ubo);
+       * of 128 when 64 would take the program past its data (G9P_PDS_MAX_DMAS)
+       */
+      unsigned chunk = g9p_env()->vs_dma_chunk;
+
+      if (chunk == 64) {
+         unsigned need = 1;
+
+         for (unsigned j = 0; j < state->num_buffers; j++)
+            need += vs_addrs[j] ? DIV_ROUND_UP(state->vs_buf_dwords[j], 64) : 0;
+         if (need > G9P_PDS_MAX_DMAS)
+            chunk = 128;
+      }
 
       for (unsigned d = 0; vs_addrs[k] && d < state->vs_buf_dwords[k]; d += chunk) {
          src[n] = vs_addrs[k] + 4 * d;
@@ -2046,8 +2436,11 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
       }
       dest += state->vs_buf_dwords[k];
    }
+   if (n > G9P_PDS_MAX_DMAS)
+      mesa_logw_once("G9P: a vertex shader's common store takes %u DMAs, over %u", n,
+                     G9P_PDS_MAX_DMAS);
    ctrl[n - 1] |= BITFIELD_BIT(31);
-   if (getenv("G9P_VSU_LOG")) {
+   if (g9p_env()->vsu_log) {
       fprintf(stderr, "g9p: vs uniforms pipeline %u: %u buffers, block %u dwords:", state->id,
               state->num_buffers, state->vs_block_dwords);
       for (unsigned k = 0; k < state->num_buffers; k++)
@@ -2263,6 +2656,23 @@ g9p_ds_isp_words(const struct pvr_cmd_buffer *cmd_buffer, unsigned pass, bool sc
 }
 
 /*
+ * The ISP pass type: 5 depth feedback for a shader's depth, 1 translucent for
+ * tile reads (blending, colour masks), 4 punch-through for discards, else 0.
+ * A shader's depth comes first: as translucent its depth is lost and the
+ * draw's depth is 0 (comet's depth rebuild has a colour target with a write
+ * mask of 0, which reads the tile).
+ */
+static unsigned
+g9p_pass_type(const struct pvr_g9p_graphics_state *state)
+{
+   if (state->writes_depth)
+      return 5u;
+   if (state->uses_fbfetch && !state->writes_coverage)
+      return 1u;
+   return state->uses_discard ? 4u : 0u;
+}
+
+/*
  * A draw in a render whose attachment has a stencil aspect: its ISP words
  * replace the depth-only ones of emit_draw()
  */
@@ -2272,7 +2682,7 @@ g9p_ds_draw_isp(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_gr
 {
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-   const unsigned pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   const unsigned pass = g9p_pass_type(state);
 
    if (!hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
        !vk_format_has_stencil(info->attachments[hw->ds_attach_idx]->vk.format))
@@ -2339,6 +2749,8 @@ VkResult
 PVR_PER_ARCH(g9p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer,
                            const struct pvr_g9p_draw *draw)
 {
+   if (draw_state(cmd_buffer, &cmd_buffer->state.gfx_pipeline->g9p)->g9p_skip)
+      return VK_SUCCESS;
    /* a merged render that may have to split before this draw */
    pvr_arch_g9p_merge_check_draw(cmd_buffer,
                                  draw_state(cmd_buffer, &cmd_buffer->state.gfx_pipeline->g9p));
@@ -2439,6 +2851,12 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
 
       if (job->g9p_draws.num_draws < ARRAY_SIZE(job->g9p_draws.pipelines))
          job->g9p_draws.pipelines[job->g9p_draws.num_draws] = state->id;
+      /* G9P_DRAWLOG (debug): each draw's pipeline and counts */
+      if (unlikely(getenv("G9P_DRAWLOG")))
+         fprintf(stderr, "g9p: draw pipeline %u %s count %u instances %u%s topo %d tiles %u,%u-%u,%u\n",
+                 state->id, draw->indexed ? "indexed" : "linear", draw->count, draw->instances,
+                 draw->indirect ? " indirect" : "", (int)cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology,
+                 dp.region[0], dp.region[1], dp.region[2], dp.region[3]);
       if (!job->g9p_draws.num_draws) {
          job->g9p_draws.render_area = info->render_area;
          memcpy(t, dp.region, sizeof(dp.region));
@@ -2448,6 +2866,7 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
          t[2] = MAX2(t[2], dp.region[2]);
          t[3] = MAX2(t[3], dp.region[3]);
       }
+      job->g9p_draws.max_fs_words = MAX2(job->g9p_draws.max_fs_words, state->fs_output_words);
       job->g9p_draws.num_draws++;
    }
 
@@ -2467,6 +2886,13 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
    result = upload_vs_uniforms(cmd_buffer, state, &dma, &vs_block);
    if (result != VK_SUCCESS)
       return result;
+   if (draw->indirect) {
+      draw->indirect->base_instance = NULL;
+      for (unsigned k = 0; k < state->num_buffers; k++) {
+         if (state->buffers[k].set == G9P_DRAW_PARAMS && vs_block)
+            draw->indirect->base_instance = (uint64_t *)(vs_block + 8 * k);
+      }
+   }
    if (state->has_xfb) {
       result = xfb_draw(cmd_buffer, state, draw, vs_block, false);
       if (result != VK_SUCCESS)
@@ -2569,12 +2995,36 @@ vs_max_instances(unsigned regs, bool xfb)
     * At least 4: vertex shaders of 68 to 124 registers (2 here) drew wrong values or hung
     * the geometry job, and passed with 4 (dEQP indexing with homes, 2026-11-08)
     */
-   const unsigned fit = MIN2(MAX2(256 / allocated, 4), 32);
-   const unsigned n = getenv("G9P_VS_MAXINST") ? (unsigned)atoi(getenv("G9P_VS_MAXINST"))
-                      : xfb ? 1u << util_logbase2(fit)
-                            : fit & ~1u;
+   /*
+    * At least 8 for shaders of 34 to 64 registers (up to 512 register-instances,
+    * beyond the bound above): comet-night-7's 61-register vertex shader (clustered
+    * lights, 78 indirect draws a frame) took 214-234 ms of geometry a render with 4
+    * and 114 ms with 8 (336 renders), and ran 5 browser runs and a 134 s soak with 8
+    * without a hang (2026-12-03). The recorded stalls above were 32 instances or odd
+    * counts. G9P_VS_MIN4=1 restores the plain 256 bound.
+    */
+   const unsigned floor_n = allocated <= 64 && !g9p_env()->vs_min4 ? 8 : 4;
+   const unsigned fit = MIN2(MAX2(256 / allocated, floor_n), 32);
+   /*
+    * Full tasks (32 instances, field 0) for vertex shaders of up to 64
+    * registers are opt in (G9P_VS_FULL_INSTANCES=1). They broke the
+    * register-instance bound measured above: a 14-register shader with 32
+    * instances hangs the geometry job in pvr-tri (448 register-instances;
+    * 8 x 32 = 256 passes), and the full-task build (5eec07ed) hung the
+    * geometry job three times in one 8-tab Chromium soak (aquarium, then
+    * field, after the OOM killer had restarted the GPU process). The aquarium
+    * ran clean with them alone, which is not evidence that 1536
+    * register-instances fit, only that the stall is rhythm dependent.
+    * G9P_VS_OLD_INSTANCES is still accepted and is now the default.
+    */
+   const struct g9p_draw_env *env = g9p_env();
+   const bool full = !xfb && allocated <= 64 && env->vs_full_instances;
+   const unsigned n = env->has_vs_maxinst ? env->vs_maxinst
+                      : full ? 32u
+                      : xfb  ? 1u << util_logbase2(fit)
+                             : fit & ~1u;
 
-   if (getenv("G9P_VS_REGLOG"))
+   if (env->vs_reglog)
       fprintf(stderr, "g9p: vertex shader %u registers, %u instances\n", regs, n);
 
    return n >= 32 ? 0 : n;
@@ -2682,7 +3132,7 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
     */
    /* a shader's depth (iOS `fragdepth`): pass 5, and bit 20 of the ISPA words off */
    /* a written coverage with tile reads: punch-through, or the samples it drops are lost */
-   pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   pass = g9p_pass_type(state);
    const uint32_t obj = g9p_isp_objtype(&cmd_buffer->vk.dynamic_graphics_state) << 28 |
                         g9p_isp_line_width(&cmd_buffer->vk.dynamic_graphics_state) << 8;
 
@@ -2813,8 +3263,8 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       s0.usc_common_size = MAX2(DIV_ROUND_UP(4 * state->vs_common_dwords, 16), 2);
       s0.pds_data_size = DIV_ROUND_UP(PVR_DW_TO_BYTES(dma->data_size),
                                       ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
-      if (getenv("G9P_VS_DMA_UNITS"))
-         s0.pds_data_size = atoi(getenv("G9P_VS_DMA_UNITS"));
+      if (g9p_env()->has_vs_dma_units)
+         s0.pds_data_size = g9p_env()->vs_dma_units;
    }
    {
       /* a draw with vertex uniforms has its own DMA program (upload_vs_uniforms()) */
@@ -2863,6 +3313,14 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       w[n++] = draw->offset;
       w[n++] = 0xaa;
       emit_words(csb, w, n);
+      if (draw->indirect && csb->status == VK_SUCCESS) {
+         uint32_t *end = csb->next;
+
+         draw->indirect->hdr = end - (draw->indexed ? 6 : 5);
+         draw->indirect->hdr_word = *draw->indirect->hdr;
+         draw->indirect->next_addr = csb->pvr_bo->vma->dev_addr.addr +
+                                     ((uint8_t *)csb->next - (uint8_t *)csb->start);
+      }
    }
    /*
     * Multiview: where this draw's kick word ended up (the whole draw sits in the current
@@ -2918,13 +3376,19 @@ PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
 
    u_foreach_bit (view, sub_cmd->view_mask) {
       for (i = 0; i < nbo; i++) {
-         VkResult result = pvr_bo_alloc(device, device->heaps.general_heap, orig[i]->bo->size,
-                                        pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
-                                        PVR_BO_ALLOC_FLAG_CPU_MAPPED, &copy[i]);
+         /* a control stream segment is asked for as PVR_CMD_BUFFER_CSB_BO_SIZE (bo->size may be
+          * that rounded up to the CPU page): ask the same, so the copy can come from the BO cache
+          */
+         const uint64_t size = orig[i]->cacheable ? PVR_CMD_BUFFER_CSB_BO_SIZE : orig[i]->bo->size;
+         VkResult result = pvr_bo_cache_alloc(device, device->heaps.general_heap, size,
+                                              pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                                              PVR_BO_ALLOC_FLAG_CPU_MAPPED, &copy[i]);
 
          if (result != VK_SUCCESS)
             return result;
          util_dynarray_append_typed(&sub_cmd->g9p_view_bos, struct pvr_bo *, copy[i]);
+         if (copy[i]->bo->size < orig[i]->bo->size)
+            return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G9P: view control stream copy too small");
          memcpy(copy[i]->bo->map, orig[i]->bo->map, orig[i]->bo->size);
       }
       /* each buffer's link to the next, packed as pvr_csb_emit_link_unmarked() does */
@@ -2982,10 +3446,10 @@ g9p_ds_clear(struct pvr_cmd_buffer *cmd_buffer, const VkClearAttachment *att,
    const float h = info->render_area.offset.y + info->render_area.extent.height;
    const bool depth = att->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
    const bool stencil = att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT;
-   const unsigned targets = hw ? hw->eot_surface_count : 0;
+   const unsigned targets = hw ? g9p_eot_count(hw) : 0;
    struct pvr_g9p_graphics_state state = {
       .vs_kick = p->clear_vs_kick,
-      .fs_kick = p->keep_kick[hw && hw->eot_surface_count
+      .fs_kick = p->keep_kick[hw && g9p_eot_count(hw)
                                  ? g9p_format_output(info->attachments[hw->eot_surfaces[0].attachment_idx]->vk.format)
                                  : G9P_OUTPUT_HALF2],
       .vs_outputs = 4,
@@ -3183,21 +3647,21 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    {
       const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
 
-      if (hw && colour->colorAttachment < hw->eot_surface_count &&
+      if (hw && colour->colorAttachment < g9p_eot_count(hw) &&
           (g9p_hw_overflow(info, hw) >> colour->colorAttachment & 1)) {
          g9p_fill_target(cmd_buffer, info->attachments[hw->eot_surfaces[colour->colorAttachment].attachment_idx],
                          colour->clearValue.color.uint32);
          return VK_SUCCESS;
       }
-      if (hw && colour->colorAttachment < hw->eot_surface_count) {
+      if (hw && colour->colorAttachment < g9p_eot_count(hw)) {
          const unsigned t = colour->colorAttachment;
          const VkFormat format = info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format;
 
-         if (hw->eot_surface_count > 1) {
+         if (g9p_eot_count(hw) > 1) {
             g9p_pack_clear(format, colour->clearValue.color.float32, packed);
             colour_data = packed;
             result = g9p_clear_one_kick(cmd_buffer->device,
-                                        g9p_render_words(info, hw, hw->eot_surface_count),
+                                        g9p_render_words(info, hw, g9p_eot_count(hw)),
                                         g9p_render_words(info, hw, t),
                                         g9p_output_words(g9p_format_output(format)), &state.fs_kick);
             if (result != VK_SUCCESS)
@@ -3236,27 +3700,46 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
  * The texture state of an image view's base level and layer (dwords 0-3;
  * the draw's DMA zeroes 4-7): the image state layout of render targets
  */
-void
-PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2])
+static void
+g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t words[2])
 {
    const struct pvr_image *image = pvr_image_view_get_image(iview);
-   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-   const VkComponentMapping *sw = &iview->vk.swizzle;
+   /*
+    * A YCbCr view: plane p as a texture of its own (R8 luma, R8G8 chroma at its
+    * subsampled size), the shader does the conversion (nir_vk_lower_ycbcr_tex()).
+    * A single plane's view of a multi-planar image: that plane.
+    */
+   const struct vk_format_ycbcr_info *ycbcr = vk_format_get_ycbcr_info(iview->vk.format);
+   unsigned pi = p;
+
+   if (image->plane_count > 1 && !ycbcr)
+      pi = iview->vk.aspects & VK_IMAGE_ASPECT_PLANE_2_BIT ? 2 :
+           iview->vk.aspects & VK_IMAGE_ASPECT_PLANE_1_BIT ? 1 : 0;
+   const struct pvr_image_plane *plane =
+      image->plane_count > 1 ? &image->planes[MIN2(pi, image->plane_count - 1)]
+                             : pvr_single_plane_const(image);
+   const VkFormat view_format = ycbcr ? vk_format_get_plane_format(iview->vk.format, p)
+                                      : iview->vk.format;
+   const VkComponentMapping identity = { 0 };
+   const VkComponentMapping *sw = ycbcr ? &identity : &iview->vk.swizzle;
    /* D32F_S8's stencil aspect: the plane after the depth, bytes (g9p_ds_stencil_offset()) */
    const bool stencil_plane = image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
                               iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
    const uint64_t plane_offset =
       stencil_plane ? image->total_size / 2 : 0;
-   uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : iview->vk.format);
+   uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : view_format);
    const bool linear = image->memlayout == PVR_MEMLAYOUT_LINEAR;
    const uint64_t addr = image->dev_addr.addr + plane->offset + plane_offset +
                          plane->mip_levels[iview->vk.base_mip_level].offset +
                          iview->vk.base_array_layer * plane->layer_size;
-   const uint32_t w = iview->vk.extent.width, h = iview->vk.extent.height;
+   const uint32_t w = ycbcr ? DIV_ROUND_UP(iview->vk.extent.width, ycbcr->planes[p].denominator_scales[0])
+                            : iview->vk.extent.width;
+   const uint32_t h = ycbcr ? DIV_ROUND_UP(iview->vk.extent.height, ycbcr->planes[p].denominator_scales[1])
+                            : iview->vk.extent.height;
    uint32_t d[4];
 
    if (!fmt) {
-      mesa_logw("G9P: texture format %s not decoded yet", vk_Format_to_str(iview->vk.format));
+      mesa_logw("G9P: texture format %s not decoded yet", vk_Format_to_str(view_format));
       fmt = g9p_image_format(VK_FORMAT_B8G8R8A8_UNORM);
    }
    /*
@@ -3324,10 +3807,24 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
       d[3] = (uint32_t)(addr >> 33) |
              (plane->mip_levels[iview->vk.base_mip_level].pitch / 64 - 1) << 15;
    }
-   if (vk_format_is_srgb(iview->vk.format))
+   if (vk_format_is_srgb(view_format))
       d[3] |= BITFIELD_BIT(13);
    words[0] = d[0] | (uint64_t)d[1] << 32;
    words[1] = d[2] | (uint64_t)d[3] << 32;
+}
+
+void
+PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2])
+{
+   g9p_pack_view_plane(iview, 0, words);
+}
+
+/* plane p's state of a YCbCr view (g9p_plane_state_offset()) */
+void
+PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsigned p,
+                                        uint64_t words[2])
+{
+   g9p_pack_view_plane(iview, p, words);
 }
 
 /*
@@ -3478,14 +3975,14 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_g9p_gfx_programs *p = &device->g9p.gfx;
-   uint32_t data[8 * G9P_MAX_TARGETS + 2] = { 0 };
+   uint32_t data[8 * G9P_MAX_HW_TARGETS + 2] = { 0 };
    struct g9p_code *c = calloc(1, sizeof(*c));
    struct pvr_suballoc_bo *bo;
    struct pvr_pds_upload kick;
    /* the targets' count in the key too: RGBA8's output kind is 0 */
    uint64_t key = (uint64_t)G9P_CACHED_BACKGROUND << 60 | (uint64_t)n << 16;
    unsigned tmp = 8, words = 0, loads = 0;
-   unsigned at[G9P_MAX_TARGETS];
+   unsigned at[G9P_MAX_HW_TARGETS];
    VkResult result;
 
    if (!c)
@@ -3597,7 +4094,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    float clear[4] = { 0, 0, 0, 0 };
    struct pvr_suballoc_bo *bo;
    struct pvr_pds_upload up;
-   uint32_t image[8 * G9P_MAX_TARGETS];
+   uint32_t image[8 * G9P_MAX_HW_TARGETS];
    VkResult result;
 
    result = g9p_ds_check(cmd_buffer, hw_render);
@@ -3609,8 +4106,8 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
     * background; the CPU clears them before the job. Everything below sees the others.
     */
    struct pvr_renderpass_hwsetup_render live_render = *hw_render;
-   struct pvr_renderpass_hwsetup_eot_surface live_eot[G9P_MAX_TARGETS];
-   struct pvr_renderpass_colorinit live_init[G9P_MAX_TARGETS];
+   struct pvr_renderpass_hwsetup_eot_surface live_eot[G9P_MAX_HW_TARGETS];
+   struct pvr_renderpass_colorinit live_init[G9P_MAX_HW_TARGETS];
    const unsigned overflow = g9p_hw_overflow(info, hw_render);
 
    if (overflow) {
@@ -3618,7 +4115,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       live_render.color_init = live_init;
       live_render.eot_surface_count = 0;
       live_render.color_init_count = 0;
-      for (unsigned t = 0; t < hw_render->eot_surface_count; t++) {
+      for (unsigned t = 0; t < g9p_eot_count(hw_render); t++) {
          if (!(overflow >> t & 1))
             live_eot[live_render.eot_surface_count++] = hw_render->eot_surfaces[t];
       }
@@ -3629,7 +4126,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          u_foreach_bit (t, overflow)
             past |= hw_render->eot_surfaces[t].attachment_idx == init->index;
          if (!past) {
-            if (live_render.color_init_count < G9P_MAX_TARGETS)
+            if (live_render.color_init_count < G9P_MAX_HW_TARGETS)
                live_init[live_render.color_init_count++] = *init;
          } else if (init->op == VK_ATTACHMENT_LOAD_OP_CLEAR && init->index < info->clear_value_count) {
             g9p_fill_target(cmd_buffer, info->attachments[init->index],
@@ -3639,7 +4136,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       hw_render = &live_render;
    }
 
-   const unsigned eot_targets = MIN2(hw_render->eot_surface_count, G9P_MAX_TARGETS);
+   const unsigned eot_targets = MIN2(g9p_eot_count(hw_render), G9P_MAX_HW_TARGETS);
 
    memset(&job->g9p, 0, sizeof(job->g9p));
    job->g9p.enabled = true;
@@ -3649,7 +4146,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
 
    /* multiview: each view's job stores to its own layer */
    u_foreach_bit (view, MAX2(hw_render->view_mask, 1)) {
-      if (hw_render->eot_surface_count) {
+      if (g9p_eot_count(hw_render)) {
          const struct pvr_image_view *iview =
             info->attachments[hw_render->eot_surfaces[0].attachment_idx];
          const struct pvr_image *image_obj = pvr_image_view_get_image(iview);
@@ -3740,7 +4237,13 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    /* twice DIV_ROUND_UP(dwords, 16) at bit 9 (Apple's 0x402, 0x402, 0x802) */
    job->g9p.eot_info = eot_targets > 2 ? 0x802 : 0x402;
    {
-      const unsigned words = g9p_render_words(info, hw_render, hw_render->eot_surface_count);
+      /*
+       * Pipelines compiled for subpasses with unstored (DONT_CARE) MRT targets
+       * still emit their full non-overflow pixel word count, so size the
+       * partition to cover both the EOT targets and the job's fragment shaders.
+       */
+      const unsigned words = MAX2(g9p_render_words(info, hw_render, g9p_eot_count(hw_render)),
+                                  job->g9p_draws.max_fs_words);
 
       job->g9p.pixel_width = words > 4 ? 8 : words > 2 ? 4 : 2;
    }
@@ -3760,7 +4263,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
     */
    bool partial_tiles = false;
 
-   if (hw_render->eot_surface_count && !getenv("G9P_NO_PARTIAL_LOAD")) {
+   if (g9p_eot_count(hw_render) && !getenv("G9P_NO_PARTIAL_LOAD")) {
       const struct pvr_image_view *iv = info->attachments[hw_render->eot_surfaces[0].attachment_idx];
       const VkRect2D *ra = &info->render_area;
       const uint32_t x1 = ra->offset.x + ra->extent.width, y1 = ra->offset.y + ra->extent.height;
@@ -3769,7 +4272,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                       ((x1 % 32) && x1 < iv->vk.extent.width) ||
                       ((y1 % 32) && y1 < iv->vk.extent.height);
    }
-   const bool load = hw_render->eot_surface_count &&
+   const bool load = g9p_eot_count(hw_render) &&
                      ((hw_render->color_init_count &&
                        hw_render->color_init[0].op == VK_ATTACHMENT_LOAD_OP_LOAD) ||
                       (partial_tiles && (!hw_render->color_init_count ||
@@ -3819,13 +4322,13 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
              sizeof(clear));
    }
    job->g9p.load = load;
-   job->g9p.load_op = !hw_render->eot_surface_count ? VK_ATTACHMENT_LOAD_OP_CLEAR
+   job->g9p.load_op = !g9p_eot_count(hw_render) ? VK_ATTACHMENT_LOAD_OP_CLEAR
                       : load ? VK_ATTACHMENT_LOAD_OP_LOAD
                       : hw_render->color_init_count ? (int)hw_render->color_init[0].op
                                                     : G9P_LOAD_OP_NONE;
    if (!load)
       memcpy(bg, clear, sizeof(clear));
-   const VkFormat bg_format = hw_render->eot_surface_count
+   const VkFormat bg_format = g9p_eot_count(hw_render)
                                  ? info->attachments[hw_render->eot_surfaces[0].attachment_idx]->vk.format
                                  : VK_FORMAT_B8G8R8A8_UNORM;
    const enum g9p_output bg_output = g9p_format_output(bg_format);
@@ -4222,4 +4725,60 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
    put32(&s, fui(t15 / w));
    dump32("frag stream", 0, (const uint32_t *)buf, s.len / 4);
    return s.len;
+}
+
+/*
+ * The indirect draws of a job about to be submitted (what wrote their arguments has
+ * finished): each one's INDEX_LIST words from its arguments, or, drawing nothing, a link
+ * past them (no count or instance count of zero reaches the VDM)
+ */
+void
+PVR_PER_ARCH(g9p_patch_indirects)(struct pvr_device *device, struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   const bool log = getenv("G9P_INDLOG") != NULL;
+
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_indirect, ind) {
+      const uint32_t *a = (const uint32_t *)PVR_PER_ARCH(g9p_cpu_addr)(device, ind->args);
+      uint32_t *w = ind->hdr;
+      uint32_t count = 0, instances = 0, first = 0, offset = 0, base = 0;
+
+      if (a) {
+         count = a[0];
+         instances = a[1];
+         if (ind->indexed) {
+            first = a[2];
+            offset = a[3];
+            base = a[4];
+         } else {
+            offset = a[2];
+            base = a[3];
+         }
+      }
+      if (log)
+         fprintf(stderr, "g9p: indirect %s %" PRIx64 ": count %u instances %u first %u offset %d base %u\n",
+                 ind->indexed ? "indexed" : "", ind->args, count, instances, first, (int)offset, base);
+      if (!count || !instances) {
+         pvr_csb_pack (&w[0], VDMCTRL_STREAM_LINK0, link)
+            link.link_addrmsb = PVR_DEV_ADDR(ind->next_addr);
+         pvr_csb_pack (&w[1], VDMCTRL_STREAM_LINK1, link)
+            link.link_addrlsb = PVR_DEV_ADDR(ind->next_addr);
+         continue;
+      }
+      if (ind->indexed) {
+         const uint64_t addr = ind->index_base + (uint64_t)first * ind->index_size;
+
+         w[0] = (ind->hdr_word & ~0xffu) | (uint32_t)(addr >> 32);
+         w[1] = (uint32_t)addr;
+         w += 2;
+      } else {
+         w[0] = ind->hdr_word;
+         w += 1;
+      }
+      w[0] = count;
+      w[1] = instances - 1;
+      w[2] = offset;
+      w[3] = 0xaa;
+      if (ind->base_instance)
+         *ind->base_instance = base;
+   }
 }

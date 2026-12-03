@@ -1,0 +1,76 @@
+{
+  "aquarium": {
+    "url": "https://github.com/WebGLSamples/WebGLSamples.github.io",
+    "revision": "6d56695888ec72b1ef2674498e307f1ab4310226",
+    "directories": [
+      "aquarium",
+      "khronos",
+      "tdl",
+      "jquery-ui-1.8.2.custom"
+    ],
+    "license": "AQUARIUM-LICENSE.md"
+  },
+  "media": {
+    "source_url": "https://raw.githubusercontent.com/renesas-rz/media/fd3241d805004ed4ed1bb1a882adcf34989207de/Big_Buck_Bunny/big_buck_bunny_1080p_30fps_30s.mp4",
+    "source_sha256": "f03e635f0d24cdd8b7b482758b16f14eb0cbfa1056c23611a3a72cf3ff039ced",
+    "copyright": "2008 Blender Foundation, www.bigbuckbunny.org",
+    "license": "CC BY 3.0 https://creativecommons.org/licenses/by/3.0/",
+    "upstream_change_log": "media/SOURCE.md",
+    "derived_clips": {
+      "h264-360.mp4": {
+        "sha256": "0434ff67a6434fc487fff324cb1a561486fdd23825b061b2f1d299f087772d4c",
+        "codec_name": "h264",
+        "profile": "High",
+        "width": 640,
+        "height": 360,
+        "has_b_frames": 2,
+        "pix_fmt": "yuv420p",
+        "avg_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "duration": "10.000000",
+        "nb_frames": "300"
+      },
+      "h264.mp4": {
+        "sha256": "12efb1f12b67d011d879c81643e09ff07aa517d0ce09630e99bd4c8850c82bec",
+        "codec_name": "h264",
+        "profile": "High",
+        "width": 1920,
+        "height": 1080,
+        "has_b_frames": 2,
+        "pix_fmt": "yuv420p",
+        "avg_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "duration": "10.000000",
+        "nb_frames": "300"
+      },
+      "hevc-360.mp4": {
+        "sha256": "7baa03f9d63fee6d03b961a62d24e610a0d11b24bc8b40adea8c1b8bf6a2cf20",
+        "codec_name": "hevc",
+        "profile": "Main",
+        "width": 640,
+        "height": 360,
+        "has_b_frames": 2,
+        "pix_fmt": "yuv420p",
+        "avg_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "duration": "10.000000",
+        "nb_frames": "300"
+      },
+      "hevc.mp4": {
+        "sha256": "fefb61fa00eda6975d40ac53dacb8e780f469c0b712e4e73d9a0c62528a16656",
+        "codec_name": "hevc",
+        "profile": "Main",
+        "width": 1920,
+        "height": 1080,
+        "has_b_frames": 2,
+        "pix_fmt": "yuv420p",
+        "avg_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "duration": "10.000000",
+        "nb_frames": "300"
+      }
+    },
+    "method": "Original H.264 video track, first 300 frames streamcopied without audio; each other clip independently encoded from those frames with ffmpeg; x264 high CRF20 and x265 main CRF21, fast preset, normal GOP; 360p scaled to 640x360."
+  },
+  "ffmpeg": "ffmpeg version n8.1.2 Copyright (c) 2000-2026 the FFmpeg developers"
+}

@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer B { uint c[]; };
+layout(push_constant) uniform P { uint x, y, z; } p;
+void main() { c[16] = p.x; c[17] = p.y; c[18] = p.z; }

@@ -1,0 +1,42 @@
+[
+  {
+    "file": "01-dtd-device.patch",
+    "sha256": "60110311b436991ad62cdbc37b7acfa555ad6e6b90abb6f409ff3e3a54aa0332",
+    "commit": "e0eb2f94d4e3a497f256e2b4f58cc7c9a7969bb4",
+    "parent": "feece321cb4e900681bae2942b518827585ab736",
+    "subject": "util: declare the supported driconf device attribute",
+    "source_repo": "/mnt/p3/project/ipadlinux/mesa"
+  },
+  {
+    "file": "02-va-dmabuf-v1.patch",
+    "sha256": "e502d55ab56c21e0e7c0f7eedc74d74d63800f5eee17f936ab0dc045df9dddcf",
+    "commit": "6660c2f7dc8e5cccf8060089dfa8fa0542339e00",
+    "parent": "8dbc4e044858bf575ef776e1e46ea8687249ab21",
+    "subject": "Preserve exported VA surfaces with DMABUF CAPTURE",
+    "source_repo": "/mnt/p3/project/ipadlinux/webgpu/test-artifacts/gpt-6.2-astra-ipad_authorized_executor-wtruby-20261128/vaapi-fix/libva-v4l2_request-cac6ece0e23ac1f944dd3af266680aff0c3184df"
+  },
+  {
+    "file": "03-va-producer-v3.patch",
+    "sha256": "355c23dd42706506c7214549341a65f7bdf2a3a6b3dd93fe02e94e65585175b8",
+    "commit": "4aef5760bda0d9a712715eeca8e9d8cfa17e18a5",
+    "parent": "bd7f8267bc9b36b68eb0cc23e97292d66aae5034",
+    "subject": "Wait for hardware completion on pre-exported HEVC and H.264 pictures",
+    "source_repo": "/mnt/p3/project/ipadlinux/webgpu/test-artifacts/gpt-6.2-astra-ipad_authorized_executor-wtruby-20261128/vaapi-fix/libva-v4l2_request-cac6ece0e23ac1f944dd3af266680aff0c3184df"
+  },
+  {
+    "file": "04-gpu-current-pass.patch",
+    "sha256": "15eec6e2503a8bc7117d69fae04609d27057541f01e7da4545013def3792a497",
+    "commit": "f9a3eceedbf106eb188212f09cd732e316627dd0",
+    "parent": "308e4c7fdabbc57c5582f2ad59d4b0fc4ea57e3d",
+    "subject": "g9p: select fragment sample route from the current emission pass",
+    "source_repo": "/mnt/p3/project/ipadlinux/webgpu/test-artifacts/gpt-6.2-astra-ipad_authorized_executor-wtruby-20261128/wsi-diag/src"
+  },
+  {
+    "file": "05-gpu-direct-metadata-v2.patch",
+    "sha256": "07e80b961fd4e3981c46c18262651ae1a91c00cdddc20d3a563a8fd401cb26fa",
+    "commit": "3a64d88cf7aa87a3085058696e65487bcbd42b72",
+    "parent": "f9a3eceedbf106eb188212f09cd732e316627dd0",
+    "subject": "g9p: record actual direct fragment sampling in shader metadata",
+    "source_repo": "/mnt/p3/project/ipadlinux/webgpu/test-artifacts/gpt-6.2-astra-ipad_authorized_executor-wtruby-20261128/wsi-diag/src"
+  }
+]

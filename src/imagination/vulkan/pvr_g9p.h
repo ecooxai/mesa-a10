@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "vk_log.h"
 
+struct pvr_buffer;
 struct pvr_cmd_buffer;
 struct pvr_compute_pipeline;
 struct pvr_device;
@@ -41,9 +42,12 @@ struct vk_graphics_pipeline_state;
 
 /*
  * The parameter buffer of a render (its local free list, bytes): the Apple
- * firmware does not grow it (pvr_arch_render_target_dataset_create())
+ * firmware does not grow it (pvr_arch_render_target_dataset_create()), and a
+ * geometry job that runs out of pages hangs. At 32 MiB comet-night-7 hung a
+ * geometry job in 2 of 4 runs after ~30 s of play; at 64 MiB 0 of 3 (and 0 of 3
+ * at 128 MiB), with >500 MiB of RAM still available.
  */
-#define G9P_FREE_LIST_SIZE (32U * 1024U * 1024U)
+#define G9P_FREE_LIST_SIZE (64U * 1024U * 1024U)
 
 /* One draw: vertices (or indices) from @offset (vertexOffset when indexed) */
 struct pvr_g9p_draw {
@@ -51,6 +55,38 @@ struct pvr_g9p_draw {
    uint64_t index_addr;
    unsigned index_size;
    uint32_t count, instances, offset;
+   /* an indirect draw: where its words are, filled in by the draw (struct g9p_indirect) */
+   struct g9p_indirect *indirect;
+};
+
+/*
+ * An indirect draw, recorded with placeholder words: at submission (when what wrote the
+ * arguments has finished) its INDEX_LIST words get the arguments read from args, or a
+ * stream link past them when it draws nothing
+ */
+struct g9p_indirect {
+   uint32_t *hdr;            /* INDEX_LIST header word (CPU address in the control stream) */
+   uint32_t hdr_word;        /* the header as recorded */
+   uint64_t next_addr;       /* device address of the word after the draw's words */
+   uint64_t *base_instance;  /* the vertex shader's G9P_DRAW_PARAMS slot, or NULL */
+   uint64_t args;            /* VkDrawIndirectCommand / VkDrawIndexedIndirectCommand */
+   uint64_t index_base;      /* indexed: index buffer address plus offset */
+   uint32_t index_size;
+   bool indexed;
+};
+
+/*
+ * An indirect dispatch, recorded with one workgroup: at submission (when what wrote the
+ * arguments has finished) its kernel record gets the group counts read from args, and
+ * gl_NumWorkGroups its values; with a zero count the record becomes a copy of the dispatch's
+ * binding DMA task, which runs no shader
+ */
+struct g9p_indirect_dispatch {
+   uint32_t *rec;            /* the kernel record (CPU address in the control stream) */
+   uint32_t kernel_rec[8];   /* the kernel record as recorded */
+   uint32_t dma_rec[8];      /* the binding DMA task before it */
+   uint32_t *num_wg[2];      /* gl_NumWorkGroups slots in the uploaded uniforms, or NULL */
+   uint64_t args;            /* VkDispatchIndirectCommand */
 };
 
 #ifdef PVR_PER_ARCH
@@ -79,7 +115,10 @@ VkResult PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
 VkResult PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd_compute *sub_cmd,
-                                        const uint32_t group_count[static 3]);
+                                        const uint32_t group_count[static 3],
+                                        uint64_t indirect);
+void PVR_PER_ARCH(g9p_patch_dispatches)(struct pvr_device *device,
+                                        struct pvr_sub_cmd_compute *sub_cmd);
 
 void PVR_PER_ARCH(g9p_end_pass)(struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_sub_cmd_compute *sub_cmd);
@@ -96,6 +135,9 @@ void PVR_PER_ARCH(g9p_graphics_pipeline_destroy)(struct pvr_graphics_pipeline *p
 
 VkResult PVR_PER_ARCH(g9p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer,
                                     const struct pvr_g9p_draw *draw);
+
+struct pvr_sub_cmd_gfx;
+void PVR_PER_ARCH(g9p_patch_indirects)(struct pvr_device *device, struct pvr_sub_cmd_gfx *sub_cmd);
 
 VkResult PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                                     const struct pvr_renderpass_hwsetup_render *hw_render,
@@ -163,6 +205,8 @@ void PVR_PER_ARCH(g9p_xfb_free)(struct pvr_cmd_buffer *cmd_buffer);
 
 struct pvr_image_view;
 void PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2]);
+void PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsigned p,
+                                             uint64_t words[2]);
 uint64_t PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info);
 
 struct pvr_sub_cmd_transfer;
@@ -175,12 +219,21 @@ VkResult PVR_PER_ARCH(g9p_transfer_submit)(struct pvr_device *device,
 VkResult PVR_PER_ARCH(g9p_meta_init)(struct pvr_device *device);
 void PVR_PER_ARCH(g9p_meta_finish)(struct pvr_device *device);
 struct pvr_cmd_buffer;
+struct pvr_image;
 bool PVR_PER_ARCH(g9p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info);
 bool PVR_PER_ARCH(g9p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImageInfo2 *info);
 bool PVR_PER_ARCH(g9p_meta_clear_color)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *image,
                                         VkImageLayout layout, const VkClearColorValue *color,
                                         uint32_t range_count, const VkImageSubresourceRange *ranges);
 bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyBufferToImageInfo2 *info);
+bool PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                                    VkFormat src_format, VkImageLayout src_layout,
+                                    struct pvr_image *dst, VkFormat dst_format,
+                                    VkImageLayout dst_layout, const VkImageResolve2 *region,
+                                    bool check_only);
+bool PVR_PER_ARCH(g9p_meta_readback)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                                     VkImageLayout src_layout, struct pvr_buffer *dst,
+                                     const VkBufferImageCopy2 *region);
 
 #   define pvr_arch_g9p_transfer_submit PVR_PER_ARCH(g9p_transfer_submit)
 #   define pvr_arch_g9p_meta_init PVR_PER_ARCH(g9p_meta_init)
@@ -189,7 +242,10 @@ bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCo
 #   define pvr_arch_g9p_meta_copy PVR_PER_ARCH(g9p_meta_copy)
 #   define pvr_arch_g9p_meta_clear_color PVR_PER_ARCH(g9p_meta_clear_color)
 #   define pvr_arch_g9p_meta_upload PVR_PER_ARCH(g9p_meta_upload)
+#   define pvr_arch_g9p_meta_resolve PVR_PER_ARCH(g9p_meta_resolve)
+#   define pvr_arch_g9p_meta_readback PVR_PER_ARCH(g9p_meta_readback)
 #   define pvr_arch_g9p_pack_image_view PVR_PER_ARCH(g9p_pack_image_view)
+#   define pvr_arch_g9p_pack_image_view_plane PVR_PER_ARCH(g9p_pack_image_view_plane)
 #   define pvr_arch_g9p_pack_sampler PVR_PER_ARCH(g9p_pack_sampler)
 #   define pvr_arch_g9p_gfx_device_init PVR_PER_ARCH(g9p_gfx_device_init)
 #   define pvr_arch_g9p_gfx_device_finish PVR_PER_ARCH(g9p_gfx_device_finish)

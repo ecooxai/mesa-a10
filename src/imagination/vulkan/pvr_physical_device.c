@@ -274,7 +274,7 @@ static void pvr_physical_device_get_supported_features(
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       /* G5P: all 28 ASTC LDR formats sampled, filtered and blit sources (pvr_g5p_format_table.h) */
-      .textureCompressionASTC_LDR = PVR_HAS_FEATURE(dev_info, apple_g5p),
+      .textureCompressionASTC_LDR = PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p),
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
@@ -633,6 +633,18 @@ static bool pvr_physical_device_get_properties(
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
    UNUSED const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
+   /*
+    * 8192 images, framebuffers and viewports: G5P (A9) and G9P (A10). G9P's texture and
+    * render target states hold width - 1 and height - 1 in 14-bit fields (bits 27 and 41,
+    * pvr_arch_g9p_gfx.c g9p_pack_view_plane(), pack_image_state(); 16383 for a sampled
+    * four-sample image of twice the size), the ZLS surface 15 bits each
+    * (g9p_zls_pixels()), the region clip and ISP_RGN count tiles, and the kernel's HWRT
+    * dataset takes the Rogue screen registers, which reach 8192 (rogue_get_render_size_max(),
+    * also what pvr_formats.c reports as maxExtent). Twiddled 8192 chains have 14 levels
+    * (pvr_image.h mip_levels[14]).
+    */
+   const bool apple_8k = PVR_HAS_FEATURE(dev_info, apple_g5p) ||
+                         PVR_HAS_FEATURE(dev_info, apple_g9p);
 
    UNUSED const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
 
@@ -685,13 +697,20 @@ static bool pvr_physical_device_get_properties(
 
       /* G5P: 8192, the Orchard kernel's render-target bound (G5P_RU_MAX_DIM) and inside the A9's
        * 14-bit width/height fields of the texture and PBE states (pvr_g5p_tex_encode.h, g5p_pbe.h) */
-      .maxImageDimension1D = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
-      .maxImageDimension2D = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxImageDimension1D = apple_8k ? 8192U : 4096U,
+      .maxImageDimension2D = apple_8k ? 8192U : 4096U,
       .maxImageDimension3D = pvr_get_texture_extent_max_z(dev_info),
-      .maxImageDimensionCube = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxImageDimensionCube = apple_8k ? 8192U : 4096U,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
-      .maxUniformBufferRange = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 64U * 1024U : 16U * 1024U,
+      /*
+       * G9P: uniform buffers are loaded like storage buffers, through the binding's 64-bit
+       * address plus a 32-bit byte offset (g9p_compile.c emit_mem()); only the first dwords
+       * read at constant offsets are copied into the common store (G9P_VS_BUF_DWORDS,
+       * G9P_FS_BUF_DWORDS), the rest are memory loads, so no 16 KiB window applies
+       */
+      .maxUniformBufferRange = (PVR_HAS_FEATURE(dev_info, apple_g5p) ||
+                                PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 64U * 1024U : 16U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
       .maxPushConstantsSize = 128U,
       .maxMemoryAllocationCount = 4096U,
@@ -709,7 +728,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetSamplers = 3U * 16U,
       .maxDescriptorSetUniformBuffers = 3U * 12U,
       .maxDescriptorSetUniformBuffersDynamic = 8U,
-      .maxDescriptorSetStorageBuffers = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 16U : 3U * 4U,
+      .maxDescriptorSetStorageBuffers = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 16U : 3U * 4U,
       .maxDescriptorSetStorageBuffersDynamic = 4U,
       .maxDescriptorSetSampledImages = 3U * 16U,
       .maxDescriptorSetStorageImages = 3U * 4U,
@@ -746,9 +765,9 @@ static bool pvr_physical_device_get_properties(
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = PVR_HAS_FEATURE(dev_info, apple_g9p) ? 120U :
          PVR_HAS_FEATURE(dev_info, apple_g5p) ? 112U : 64U, /* G5P: 4 * PCO_G5P_MAX_FS_VARYINGS */
-      .maxFragmentOutputAttachments = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U, /* G5P: 5..8 compact UNORM8 targets */
+      .maxFragmentOutputAttachments = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 8U : 4U, /* G5P: compact UNORM8; G9P: overflow >4 */
       .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
-      .maxFragmentCombinedOutputResources = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U,
+      .maxFragmentCombinedOutputResources = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 8U : 4U,
 
       /* Compute Shader Limits */
       .maxComputeSharedMemorySize = 16U * 1024U,
@@ -761,10 +780,10 @@ static bool pvr_physical_device_get_properties(
        * tasks per USC). Barriers above 32 lanes are Apple's software barrier (g5p_barrier.h); a pipeline whose
        * temporaries cannot keep every task of a barriered workgroup resident is refused at creation
        * (pvr_arch_g5p_compute.c). */
-      .maxComputeWorkGroupInvocations = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+      .maxComputeWorkGroupInvocations = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 256U : 128U,
       .maxComputeWorkGroupSize = {
-        [0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
-        [1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+        [0] = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 256U : 128U,
+        [1] = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 256U : 128U,
         [2] = 64U,
       },
 
@@ -779,11 +798,11 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
       .maxViewports = 1U, /* Requires multiViewport */
 
-      .maxViewportDimensions[0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
-      .maxViewportDimensions[1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxViewportDimensions[0] = apple_8k ? 8192U : 4096U,
+      .maxViewportDimensions[1] = apple_8k ? 8192U : 4096U,
       /* at least [-2 * maxViewportDimensions, 2 * maxViewportDimensions - 1] */
-      .viewportBoundsRange[0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? -16384.0f : -8192.0f,
-      .viewportBoundsRange[1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 16383.0f : 8191.0f,
+      .viewportBoundsRange[0] = apple_8k ? -16384.0f : -8192.0f,
+      .viewportBoundsRange[1] = apple_8k ? 16383.0f : 8191.0f,
 
       .viewportSubPixelBits = 0U,
       .minMemoryMapAlignment = pdevice->ws->page_size,
@@ -803,8 +822,8 @@ static bool pvr_physical_device_get_properties(
       .maxInterpolationOffset = 0.5f,
       .subPixelInterpolationOffsetBits = 4U,
 
-      .maxFramebufferWidth = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
-      .maxFramebufferHeight = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8192U : 4096U,
+      .maxFramebufferWidth = apple_8k ? 8192U : 4096U,
+      .maxFramebufferHeight = apple_8k ? 8192U : 4096U,
       .maxFramebufferLayers = 256U,
 
       /* Note: update nir_shader_compiler_options.max_samples when changing this. */
@@ -812,15 +831,15 @@ static bool pvr_physical_device_get_properties(
       .framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .maxColorAttachments = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U, /* G5P: 5..8 compact UNORM8 targets (pvr_g5p_mrt.h) */
+      .maxColorAttachments = (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) ? 8U : 4U, /* G5P: compact UNORM8; G9P: overflow >4 */
       .sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 0.0f,
+      .timestampComputeAndGraphics = PVR_HAS_FEATURE(dev_info, apple_g9p),
+      .timestampPeriod = PVR_HAS_FEATURE(dev_info, apple_g9p) ? 1.0f : 0.0f,
 
       .maxClipDistances = PVR_MAX_USER_PLANES,
       .maxCullDistances = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 0U : PVR_MAX_USER_PLANES, /* no shaderCullDistance */
@@ -986,7 +1005,7 @@ static bool pvr_physical_device_get_properties(
       .minSubgroupSize = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 1U : ROGUE_MAX_INSTANCES_PER_TASK,
       .maxSubgroupSize = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 1U : ROGUE_MAX_INSTANCES_PER_TASK,
       .maxComputeWorkgroupSubgroups = PVR_HAS_FEATURE(dev_info, apple_g5p) ?
-                                       256U : 128U / ROGUE_MAX_INSTANCES_PER_TASK,
+                                       256U : (PVR_HAS_FEATURE(dev_info, apple_g9p) ? 256U : 128U) / ROGUE_MAX_INSTANCES_PER_TASK,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */
@@ -1273,7 +1292,21 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_winsys_destroy;
 
-   if (!pvr_device_is_conformant(&pdevice->dev_info)) {
+   /*
+    * The A10 (G9P) is on by default in this fork: Chromium's WebGPU, WebGL and
+    * compositing run on it. Zink is the exception: with the device visible, Mesa's
+    * GL loader picks zink on it over llvmpipe for every GL application, which has
+    * not been tested, so zink still needs PVR_I_WANT_A_BROKEN_VULKAN_DRIVER (or
+    * PVR_ZINK=1). PVR_NO_A10=1 hides the device again.
+    */
+   const bool g9p_default =
+      PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) &&
+      !os_get_option("PVR_NO_A10") &&
+      !(instance->vk.app_info.engine_name &&
+        !strcmp(instance->vk.app_info.engine_name, "mesa zink") &&
+        !os_get_option("PVR_ZINK"));
+
+   if (!pvr_device_is_conformant(&pdevice->dev_info) && !g9p_default) {
       if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = vk_errorf(instance,
                             VK_ERROR_INCOMPATIBLE_DRIVER,
@@ -1512,6 +1545,7 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
@@ -1519,6 +1553,8 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
 
    vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = pvr_queue_family_properties;
+      if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p))
+         p->queueFamilyProperties.timestampValidBits = 64;
 
       vk_foreach_struct (sType, ext, p->pNext) {
          switch (sType) {
