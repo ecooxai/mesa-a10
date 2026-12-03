@@ -234,6 +234,18 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    /* G9P_CAPTURE_REGS (any value): compiled compute shaders too; G9P_PIPELOG: their hash */
    if (capture && getenv("G9P_CAPTURE_REGS"))
       g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
+   if (getenv("G9P_SKIP")) {
+      struct blob blob;
+      char ch[16];
+
+      blob_init(&blob);
+      nir_serialize(&blob, capture ? capture : nir, false);
+      snprintf(ch, sizeof(ch), "%08x", blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size));
+      blob_finish(&blob);
+      state->g9p_skip = strstr(getenv("G9P_SKIP"), ch) != NULL;
+      if (state->g9p_skip)
+         fprintf(stderr, "g9p: skip compute pipeline cs %s\n", ch);
+   }
    if (getenv("G9P_PIPELOG")) {
       struct blob blob;
 
@@ -311,6 +323,9 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_pds_upload bind, kernel;
    unsigned bind_dwords, ctrl0, nc = 0;
    VkResult result;
+
+   if (state->g9p_skip)
+      return VK_SUCCESS;
 
    /*
     * Values the DMA copies that are not in descriptor memory: the

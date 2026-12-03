@@ -984,7 +984,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
 
    /* G9P_PIPELOG: the hash G9P_CAPTURE names this shader's file with */
-   if (getenv("G9P_PIPELOG") || getenv("G9P_STUB")) {
+   if (getenv("G9P_PIPELOG") || getenv("G9P_STUB") || getenv("G9P_SKIP")) {
       struct blob blob;
 
       blob_init(&blob);
@@ -1256,6 +1256,12 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
             .offset = a->offset,
             .format = vk_format_to_pipe_format(a->format),
          };
+         /* G9P_ATTRLOG (diagnosis): each pipeline's vertex attributes */
+         if (getenv("G9P_ATTRLOG"))
+            fprintf(stderr, "g9p: pipeline %u attrib %u: %s binding %u offset %u stride %u%s divisor %u\n",
+                    state->id, loc, vk_Format_to_str(a->format), a->binding, a->offset,
+                    b->stride, b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? " instance" : "",
+                    b->divisor);
       }
    }
 
@@ -1369,6 +1375,15 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       fprintf(stderr, "g9p: pipeline %u vs %08x fs %08x vs regs %u fs regs %u vs %" PRId64 " us fs %" PRId64 " us\n",
               state->id, g9p_pipelog_hash[1], g9p_pipelog_hash[0], vs.num_regs, fs.num_regs,
               g9p_pipelog_us[1], g9p_pipelog_us[0]);
+   if (getenv("G9P_SKIP")) {
+      char vh[16], fh[16];
+
+      snprintf(vh, sizeof(vh), "%08x", g9p_pipelog_hash[1]);
+      snprintf(fh, sizeof(fh), "%08x", g9p_pipelog_hash[0]);
+      state->g9p_skip = strstr(getenv("G9P_SKIP"), vh) || strstr(getenv("G9P_SKIP"), fh);
+      if (state->g9p_skip)
+         fprintf(stderr, "g9p: skip pipeline %u vs %s fs %s\n", state->id, vh, fh);
+   }
    if (fs.num_varyings > vs.num_varyings) {
       result = g9p_error(device,
                          "G9P: the fragment shader reads varyings the vertex shader "
@@ -2715,6 +2730,8 @@ VkResult
 PVR_PER_ARCH(g9p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer,
                            const struct pvr_g9p_draw *draw)
 {
+   if (draw_state(cmd_buffer, &cmd_buffer->state.gfx_pipeline->g9p)->g9p_skip)
+      return VK_SUCCESS;
    /* a merged render that may have to split before this draw */
    pvr_arch_g9p_merge_check_draw(cmd_buffer,
                                  draw_state(cmd_buffer, &cmd_buffer->state.gfx_pipeline->g9p));

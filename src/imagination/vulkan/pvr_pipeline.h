@@ -135,12 +135,16 @@ struct pvr_g9p_compute_state {
    bool uses_workgroup_id;
    unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
    unsigned shared_size;
+   /* G9P_SKIP=HASH[,HASH..] (diagnosis): its dispatches are dropped */
+   bool g9p_skip;
 };
 
 /* Apple G9P (has_apple_g9p): a graphics pipeline's programs (pvr_arch_g9p_gfx.c) */
 struct pvr_g9p_graphics_state {
    /* a number for debug output (G9P_DEBUG prints it before its shaders) */
    unsigned id;
+   /* G9P_SKIP=HASH[,HASH..] (diagnosis): its draws are dropped (G9P_PIPELOG hashes) */
+   bool g9p_skip;
    /*
     * With cube samples: the same pipeline sampling them as 2D arrays per face,
     * for draws whose sampler asks for no filtering across faces
