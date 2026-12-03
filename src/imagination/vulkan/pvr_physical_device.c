@@ -1292,7 +1292,21 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_winsys_destroy;
 
-   if (!pvr_device_is_conformant(&pdevice->dev_info)) {
+   /*
+    * The A10 (G9P) is on by default in this fork: Chromium's WebGPU, WebGL and
+    * compositing run on it. Zink is the exception: with the device visible, Mesa's
+    * GL loader picks zink on it over llvmpipe for every GL application, which has
+    * not been tested, so zink still needs PVR_I_WANT_A_BROKEN_VULKAN_DRIVER (or
+    * PVR_ZINK=1). PVR_NO_A10=1 hides the device again.
+    */
+   const bool g9p_default =
+      PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) &&
+      !os_get_option("PVR_NO_A10") &&
+      !(instance->vk.app_info.engine_name &&
+        !strcmp(instance->vk.app_info.engine_name, "mesa zink") &&
+        !os_get_option("PVR_ZINK"));
+
+   if (!pvr_device_is_conformant(&pdevice->dev_info) && !g9p_default) {
       if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = vk_errorf(instance,
                             VK_ERROR_INCOMPATIBLE_DRIVER,
