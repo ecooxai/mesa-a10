@@ -4531,6 +4531,7 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
                    !nir_foreach_src(instr, src_not_pending, ctx))
                   flush_loads(ctx);
             }
+            const unsigned trace_from = ctx->c->n;
             if (!emit_instr(ctx, instr)) {
                if (getenv("G9P_DEBUG") || !ctx->oom) {
                   fprintf(stderr, "g9p: cannot compile: ");
@@ -4557,6 +4558,9 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
                fprintf(stderr, "g9p: ip %3u busy %2u max r%-2u %016" PRIx64 " ", ctx->ip,
                        util_bitcount64(ctx->busy), ctx->max_reg, ctx->busy);
                nir_print_instr(instr, stderr);
+               /* the words this instruction emitted (with flushed loads before it) */
+               for (unsigned k = trace_from; k < ctx->c->n; k++)
+                  fprintf(stderr, "%s%04x", k == trace_from ? "\n      " : " ", ctx->c->w[k]);
                fputc('\n', stderr);
             }
             expire_keys(ctx, ctx->ip, true, UINT_MAX);
@@ -4935,12 +4939,12 @@ phis_scalar(const nir_instr *instr, const void *data)
    return 1;
 }
 
-/* The A10 USC shifts saturate for an out-of-range count. NIR's 32-bit
- * shifts use the low five bits. Do this after algebraic optimization,
+/* The A10 USC shifts saturate for an out-of-range count (0 for a count of 32 or
+ * more, in every stage). NIR's 32-bit shifts use the low five bits. Do this after algebraic optimization,
  * which is allowed to remove an explicit count mask for NIR shifts.
  */
 static bool
-mask_compute_shift_count(nir_builder *b, nir_alu_instr *alu, void *data)
+mask_shift_count(nir_builder *b, nir_alu_instr *alu, void *data)
 {
    if ((alu->op != nir_op_ishl && alu->op != nir_op_ushr && alu->op != nir_op_ishr) ||
        alu->def.bit_size != 32 || alu->def.num_components != 1)
@@ -4949,6 +4953,10 @@ mask_compute_shift_count(nir_builder *b, nir_alu_instr *alu, void *data)
    nir_scalar count = nir_scalar_chase_movs(nir_get_scalar(alu->src[1].src.ssa,
                                                            alu->src[1].swizzle[0]));
    if (nir_scalar_is_const(count) && nir_scalar_as_uint(count) < 32)
+      return false;
+   /* a count already below 32 ((v & 1) << 4): no mask */
+   if (!nir_scalar_is_const(count) &&
+       nir_unsigned_upper_bound(b->shader, data, count) < 32)
       return false;
 
    b->cursor = nir_before_instr(&alu->instr);
@@ -7090,9 +7098,16 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                nir_metadata_control_flow, NULL);
       optimize(nir);
    }
-   if (stage == MESA_SHADER_COMPUTE && !out->a9)
-      NIR_PASS(_, nir, nir_shader_alu_pass, mask_compute_shift_count,
-               nir_metadata_control_flow, NULL);
+   /*
+    * Every stage: Comet Night 7's vertex shaders lost their meshes to `w >> (v & 31u)`
+    * with v >= 32 (the mask gone after algebraic optimization, the count saturating)
+    */
+   if (!out->a9) {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      NIR_PASS(_, nir, nir_shader_alu_pass, mask_shift_count,
+               nir_metadata_control_flow, range_ht);
+      _mesa_hash_table_destroy(range_ht, NULL);
+   }
    /* registers hold one component: vec4 phis of loops and ifs too */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, phis_scalar, NULL);
    NIR_PASS(_, nir, nir_lower_bool_to_int32);
@@ -7359,6 +7374,9 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
     * Fragment shaders that run out of registers park the NIR register live
     * at that point with the furthest last use above r31 and try again.
     */
+   /* G9P_FINAL_NIR (debug): the shader as register allocation sees it */
+   if (getenv("G9P_FINAL_NIR"))
+      nir_print_shader(nir, stderr);
    ctx.home = ralloc_array(mem_ctx, int16_t, impl->ssa_alloc * 4);
    memset(ctx.home, -1, impl->ssa_alloc * 4 * sizeof(*ctx.home));
    ctx.spill_addr_home = -1;
@@ -7538,7 +7556,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                const unsigned lanes = MAX2(out->local_size[0], 1) * MAX2(out->local_size[1], 1) *
                                       MAX2(out->local_size[2], 1);
                const unsigned base = G9P_SHARED_BASE + align(out->shared_size, 16);
-               const unsigned limit = 16384; /* maxComputeSharedMemorySize, bytes after the IDs too */
+               const unsigned limit = debug_get_num_option("G9P_SPILL_SHARED_LIMIT", 16384); /* maxComputeSharedMemorySize, bytes after the IDs too */
                const unsigned max_slots = limit > base ? (limit - base) / (4 * lanes) : 0;
                bool ok = max_slots > 0;
 
