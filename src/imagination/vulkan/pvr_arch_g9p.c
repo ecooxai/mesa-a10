@@ -504,10 +504,16 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
 
    /*
     * Threadgroup memory: the workgroup IDs (G9P_SHARED_BASE bytes), then the shared
-    * variables; kernel record word 6's allocation (COMPUTE.md), in 16-byte units (one was enough
-    * so far; the unit is not measured)
+    * variables; kernel record word 6's allocation, G9P_CDM_TG_ALLOC_UNIT-byte units in 9 bits
+    * (g9p_cdm_kernel()). Accesses past it are dropped (a load leaves its register as it was).
     */
-   const uint32_t tg_alloc = MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, 16), 1);
+   const uint32_t tg_alloc =
+      MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, G9P_CDM_TG_ALLOC_UNIT), 1);
+
+   if (tg_alloc > G9P_CDM_TG_ALLOC_MAX)
+      return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN,
+                       "G9P: %u bytes of threadgroup memory, more than the allocation field holds",
+                       G9P_SHARED_BASE + state->shared_size);
    {
       struct pvr_csb *csb = &sub_cmd->control_stream;
       struct g9p_cdm_record bind_rec =
