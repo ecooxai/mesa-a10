@@ -2758,8 +2758,15 @@ emit_output(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    r = src_reg(ctx, v);
    if (r < 0)
       return false;
-   if (ctx->temps & BITFIELD64_BIT(r)) {
-      /* reloaded from above r31 into a temporary: an output keeps its own */
+   /*
+    * Reloaded from above r31 into a temporary, or a NIR register's (its
+    * register is freed when the register dies, the output's pin with it, while
+    * the output waits for the next one: comet's VS lost a varying to the next
+    * compare): an output keeps its own
+    */
+   if ((ctx->temps & BITFIELD64_BIT(r)) ||
+       (ctx->stage == MESA_SHADER_VERTEX && nir_def_instr(v.def)->type == nir_instr_type_intrinsic &&
+        nir_instr_as_intrinsic(nir_def_instr(v.def))->intrinsic == nir_intrinsic_load_reg)) {
       int own = alloc_reg(ctx);
 
       if (own < 0)
@@ -7195,10 +7202,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       /* G9P_OLD_VS_ORDER: outputs and values in the order before (A/B tests) */
       const bool reorder = (!g9p_no_schedule || pressure) && !getenv("G9P_OLD_VS_ORDER");
 
-      if (reorder)
+      /* G9P_NO_HOIST_CF, G9P_NO_HOIST_OUT, G9P_NO_SINK: one of them off (A/B tests) */
+      if (reorder && !getenv("G9P_NO_HOIST_CF"))
          NIR_PASS(_, nir, hoist_outputs_across_cf);
-      NIR_PASS(_, nir, hoist_vertex_outputs);
-      if (reorder)
+      if (!getenv("G9P_NO_HOIST_OUT"))
+         NIR_PASS(_, nir, hoist_vertex_outputs);
+      if (reorder && !getenv("G9P_NO_SINK"))
          NIR_PASS(_, nir, sink_vertex_values, g9p_move_inputs, pressure);
    }
    /* lower_output_decl_regs(): which ifs every lane takes the same way */
