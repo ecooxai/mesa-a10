@@ -2724,6 +2724,32 @@ emit_output(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       r = src_reg(ctx, v);
       if (r < 0)
          return false;
+      /*
+       * A top-level store of the same component still waiting (written when the
+       * next comes, or at the end): out now, before this one, or it would be written
+       * after and win (lower_output_decl_regs: a value set before an if, replaced in
+       * one of its branches).
+       */
+      for (unsigned i = 0; i < ctx->num_outputs; i++) {
+         if (ctx->outputs[i].slot != slot)
+            continue;
+         const int prev = ctx->outputs[i].reg;
+         bool live = prev == r;
+
+         g9p_vs_output(ctx->c, prev, slot);
+         for (unsigned j = i + 1; j < ctx->num_outputs; j++)
+            ctx->outputs[j - 1] = ctx->outputs[j];
+         ctx->num_outputs--;
+         for (unsigned j = 0; j < ctx->num_outputs && !live; j++)
+            live = ctx->outputs[j].reg == prev;
+         for (unsigned k = 0; k < ctx->num_keys && !live; k++)
+            live = ctx->reg[k] == prev && ctx->last_use[k] > ctx->ip;
+         if (!live) {
+            ctx->pinned &= ~BITFIELD64_BIT(prev);
+            ctx->busy &= ~BITFIELD64_BIT(prev);
+         }
+         i--;
+      }
       g9p_vs_output(ctx->c, r, slot);
       release(ctx, &intr->instr);
       return true;
@@ -5577,7 +5603,7 @@ hoist_outputs_across_cf(nir_shader *nir)
  * g9p_end_vertex() always has a final output.
  */
 static bool
-lower_output_decl_regs(nir_shader *nir)
+lower_output_decl_regs(nir_shader *nir, struct set *divergent_ifs)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool progress = false;
@@ -5690,6 +5716,28 @@ lower_output_decl_regs(nir_shader *nir)
          if (parent->block->index > load->instr.block->index) {
             ok = false;
             break;
+         }
+      }
+      if (!ok)
+         continue;
+
+      /*
+       * An output write ignores the execution mask: the lanes that skip a branch would
+       * be written as well. Only branches of ifs all the lanes take the same way
+       * (divergence analysis before nir_convert_from_ssa, whose load_regs carry
+       * none), and no loops.
+       */
+      nir_foreach_use(use, &decl->def) {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent == &load->instr)
+            continue;
+         for (nir_cf_node *n = parent->block->cf_node.parent;
+              ok && n->type != nir_cf_node_function; n = n->parent) {
+            if (n->type == nir_cf_node_loop)
+               ok = false;
+            else if (n->type == nir_cf_node_if &&
+                     _mesa_set_search(divergent_ifs, nir_cf_node_as_if(n)))
+               ok = false;
          }
       }
       if (!ok)
@@ -7153,10 +7201,21 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       if (reorder)
          NIR_PASS(_, nir, sink_vertex_values, g9p_move_inputs, pressure);
    }
+   /* lower_output_decl_regs(): which ifs every lane takes the same way */
+   struct set *divergent_ifs = _mesa_pointer_set_create(NULL);
+   if (ctx.flush_outputs && stage == MESA_SHADER_VERTEX) {
+      nir_divergence_analysis(nir);
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_if *nif = nir_block_get_following_if(block);
+         if (nif && nir_src_is_divergent(&nif->condition))
+            _mesa_set_add(divergent_ifs, nif);
+      }
+   }
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    if (ctx.flush_outputs && stage == MESA_SHADER_VERTEX &&
        !(nir->xfb_info && nir->xfb_info->buffers_written))
-      NIR_PASS(_, nir, lower_output_decl_regs);
+      NIR_PASS(_, nir, lower_output_decl_regs, divergent_ifs);
+   _mesa_set_destroy(divergent_ifs, NULL);
    NIR_PASS(_, nir, wrap_loop_breaks);
    /*
     * a shader that ran out of registers: order by register pressure. Not one that
