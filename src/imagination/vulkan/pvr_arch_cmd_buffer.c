@@ -273,6 +273,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       case PVR_SUB_CMD_TYPE_COMPUTE:
       case PVR_SUB_CMD_TYPE_QUERY:
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->compute.g9p_query);
+         util_dynarray_fini(&sub_cmd->compute.g9p_indirect_dispatches);
          for (struct pvr_g5p_dispatch_log *l = sub_cmd->compute.g5p_log_first, *next; l; l = next) {
             next = l->next;
             free(l->line);
@@ -3141,6 +3142,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       pvr_csb_init(device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
                    &sub_cmd->compute.control_stream);
+      sub_cmd->compute.g9p_indirect_dispatches = UTIL_DYNARRAY_INIT;
       break;
 
    case PVR_SUB_CMD_TYPE_TRANSFER:
@@ -7390,6 +7392,21 @@ static void pvr_cmd_dispatch(
 
    PVR_TRACE_BEGIN_COMPUTE(cmd_buffer);
 
+   /*
+    * G9P: an indirect dispatch's group counts are read on the CPU when its job is
+    * submitted, so it starts a job of its own: what wrote them (Dawn's validation
+    * dispatch, a culling pass) has then finished
+    */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
+       indirect_addr.addr && state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+   }
+
    pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
 
    sub_cmd = &state->current_sub_cmd->compute;
@@ -7411,8 +7428,8 @@ static void pvr_cmd_dispatch(
       return;
    PVR_G5P_HOOK(compute_dispatch)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
-      /* Indirect dispatches and base groups are not supported yet */
-      result = pvr_arch_g9p_cmd_dispatch(cmd_buffer, sub_cmd, workgroup_size);
+      /* indirect dispatches: patched at submission (g9p_patch_dispatches); base groups are not supported yet */
+      result = pvr_arch_g9p_cmd_dispatch(cmd_buffer, sub_cmd, workgroup_size, indirect_addr.addr);
       if (result != VK_SUCCESS)
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       goto end_cmd_dispatch;
@@ -11233,6 +11250,17 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
+/* G9P_NATIVE_CS_BARRIER=1 (debug): compute-to-compute barriers as fence records in the job */
+static bool
+g9p_native_cs_barrier(void)
+{
+   static int v = -1;
+
+   if (v < 0)
+      v = getenv("G9P_NATIVE_CS_BARRIER") && atoi(getenv("G9P_NATIVE_CS_BARRIER"));
+   return v;
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        const VkDependencyInfo *pDependencyInfo)
 {
@@ -11372,10 +11400,25 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           *     anything new.
           */
          PVR_G5P_HOOK(compute_barrier)
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
+             !g9p_native_cs_barrier()) {
+            /*
+             * G9P: the next dispatch in a job of its own. The native fence records below drain
+             * the earlier dispatches, but a later dispatch's loads can still return what an
+             * earlier one read before it stored (an object's state in a GPU culling pass,
+             * scratch/atomics lodrun: the counts drift); a new job reads memory afresh. Compute
+             * jobs run one at a time (pvr_process_compute_cmd()).
+             */
+            result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+            if (result != VK_SUCCESS)
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+            break;
+         }
          if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
             /* The IDFWDF program below is Rogue USC. The G9P native
              * fence records drain prior dispatches without terminating
              * the stream; the next dispatch remains in the same job.
+             * G9P_NATIVE_CS_BARRIER=1 (debug) only: see above.
              */
             struct pvr_sub_cmd_compute *sub = &current_sub_cmd->compute;
             pvr_arch_g9p_end_pass(cmd_buffer, sub);

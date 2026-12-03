@@ -287,7 +287,8 @@ emit_record(struct pvr_csb *csb, const struct g9p_cdm_record *rec)
 VkResult
 PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                struct pvr_sub_cmd_compute *sub_cmd,
-                               const uint32_t group_count[static 3])
+                               const uint32_t group_count[static 3],
+                               uint64_t indirect)
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_compute_pipeline *pipeline = cmd_buffer->state.compute_pipeline;
@@ -509,11 +510,62 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
 
       pvr_csb_set_relocation_mark(csb);
       emit_record(csb, &bind_rec);
-      emit_record(csb, &kernel_rec);
+      uint32_t *rec = pvr_arch_csb_alloc_dwords(csb, 8);
+      if (rec)
+         memcpy(rec, kernel_rec.w, sizeof(kernel_rec.w));
       pvr_csb_clear_relocation_mark(csb);
+
+      if (indirect && rec) {
+         struct g9p_indirect_dispatch ind = { .rec = rec, .args = indirect };
+         uint32_t *u = pvr_bo_suballoc_get_map_addr(uniforms_bo);
+
+         memcpy(ind.kernel_rec, kernel_rec.w, sizeof(ind.kernel_rec));
+         memcpy(ind.dma_rec, bind_rec.w, sizeof(ind.dma_rec));
+         for (unsigned k = 0; k < n; k++) {
+            if (state->buffers[k].set == G9P_NUM_WORKGROUPS)
+               ind.num_wg[state->buffers[k].binding ? 1 : 0] = &u[2 * k];
+         }
+         util_dynarray_append_typed(&sub_cmd->g9p_indirect_dispatches,
+                                    struct g9p_indirect_dispatch, ind);
+      }
    }
 
    return VK_SUCCESS;
+}
+
+/*
+ * Indirect dispatches: the group counts from their arguments, once what wrote them has
+ * finished (pvr_process_compute_cmd())
+ */
+void
+PVR_PER_ARCH(g9p_patch_dispatches)(struct pvr_device *device,
+                                   struct pvr_sub_cmd_compute *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirect_dispatches, struct g9p_indirect_dispatch, ind) {
+      const uint8_t *src = PVR_PER_ARCH(g9p_cpu_addr)(device, ind->args);
+      uint32_t g[3] = { 0, 0, 0 };
+
+      if (src)
+         memcpy(g, src, sizeof(g));
+      else
+         mesa_loge("G9P: indirect dispatch arguments at 0x%" PRIx64 " not found", ind->args);
+      if (getenv("G9P_INDLOG"))
+         fprintf(stderr, "g9p: indirect dispatch %ux%ux%u\n", g[0], g[1], g[2]);
+      if (!g[0] || !g[1] || !g[2]) {
+         memcpy(ind->rec, ind->dma_rec, sizeof(ind->dma_rec));
+         continue;
+      }
+      memcpy(ind->rec, ind->kernel_rec, sizeof(ind->kernel_rec));
+      ind->rec[3] = g[0] - 1;
+      ind->rec[4] = g[1] - 1;
+      ind->rec[5] = g[2] - 1;
+      if (ind->num_wg[0]) {
+         ind->num_wg[0][0] = g[0];
+         ind->num_wg[0][1] = g[1];
+      }
+      if (ind->num_wg[1])
+         ind->num_wg[1][0] = g[2];
+   }
 }
 
 /*

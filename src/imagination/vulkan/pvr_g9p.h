@@ -72,6 +72,20 @@ struct g9p_indirect {
    bool indexed;
 };
 
+/*
+ * An indirect dispatch, recorded with one workgroup: at submission (when what wrote the
+ * arguments has finished) its kernel record gets the group counts read from args, and
+ * gl_NumWorkGroups its values; with a zero count the record becomes a copy of the dispatch's
+ * binding DMA task, which runs no shader
+ */
+struct g9p_indirect_dispatch {
+   uint32_t *rec;            /* the kernel record (CPU address in the control stream) */
+   uint32_t kernel_rec[8];   /* the kernel record as recorded */
+   uint32_t dma_rec[8];      /* the binding DMA task before it */
+   uint32_t *num_wg[2];      /* gl_NumWorkGroups slots in the uploaded uniforms, or NULL */
+   uint64_t args;            /* VkDispatchIndirectCommand */
+};
+
 #ifdef PVR_PER_ARCH
 
 VkResult PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer,
@@ -98,7 +112,10 @@ VkResult PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
 VkResult PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd_compute *sub_cmd,
-                                        const uint32_t group_count[static 3]);
+                                        const uint32_t group_count[static 3],
+                                        uint64_t indirect);
+void PVR_PER_ARCH(g9p_patch_dispatches)(struct pvr_device *device,
+                                        struct pvr_sub_cmd_compute *sub_cmd);
 
 void PVR_PER_ARCH(g9p_end_pass)(struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_sub_cmd_compute *sub_cmd);

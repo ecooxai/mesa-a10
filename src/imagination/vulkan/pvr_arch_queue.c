@@ -751,6 +751,24 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       return VK_SUCCESS;
    }
 
+   if (util_dynarray_num_elements(&sub_cmd->g9p_indirect_dispatches, char)) {
+      /* the group counts may come from earlier GPU work (a culling pass, Dawn's validation) */
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+
+      if (wait)
+         result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      for (unsigned i = 0; result == VK_SUCCESS && i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
+         if (queue->last_job_signal_sync[i])
+            result = vk_sync_wait(&device->vk, queue->last_job_signal_sync[i], 0,
+                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      }
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, sync);
+         return result;
+      }
+      PVR_PER_ARCH(g9p_patch_dispatches)(device, sub_cmd);
+   }
+
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,
       sub_cmd,

@@ -291,6 +291,8 @@ struct pvr_sub_cmd_compute {
    bool g5p_kernel_since_end;
    struct pvr_g5p_dispatch_log *g5p_log_first, *g5p_log_last;
    unsigned g5p_log_count;
+   /* G9P: indirect dispatches' group counts to fill in at submission (struct g9p_indirect_dispatch) */
+   struct util_dynarray g9p_indirect_dispatches;
 };
 
 struct pvr_sub_cmd_transfer {

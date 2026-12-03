@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 64) in;
+/* c[0..7]: per-bucket counts, c[8]: frame, c[64+g]: object state */
+layout(std430, binding = 0) coherent buffer B { uint c[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+   uint g = gl_GlobalInvocationID.x;
+   if (g >= p.n) return;
+   uint f = c[8];
+   uint h = (g * 2654435761u) ^ (f * 40503u);
+   h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+   uint nv = h & 7u;
+   uint ov = c[64u + g];
+   if (nv != ov) {
+      atomicAdd(c[nv], 1u);
+      atomicAdd(c[ov], 0xffffffffu);
+      c[64u + g] = nv;
+   }
+}
