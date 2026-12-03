@@ -1,37 +1,43 @@
-# iPad A10 concurrent Chromium test, 28 November 2026
+# iPad A10 native WebGPU: comet-night-7 (updated 2026-12-03)
 
-Branch `gpt-6.2-astra-ultra-branch_fixture_setup-chromewebgpufix` starts at `7260b3efe367bf597df6e6b825df024838e0dc64`. The previous handoff is archived as `agent/archive/continue-gpt-6.2-astra-branch_fixture_setup-wtruby-20261128T152349Z.md`. Two pre-existing untracked `.bak-20261125-pre-omnibox` files remain under `src/imagination/vulkan/`.
+The goals are:
 
-The explicit request is to improve A10 Chromium GPU/WebGL and H.264/HEVC hardware decode, operating the browser as `tablet` on Xorg `:0`. Baseline investigation begins with the installed Chromium 158 and system drivers. Keep candidate libraries process-local and distinguish driver attribution, presentation correctness, throughput and memory pressure.
+1. Clean WebGPU: `isFallback=false`, no hangs, no DEVICE_LOST.
+2. https://www.spawn.co/@ecoo/comet-night-7 renders its full 3D scene.
+3. At least 10 FPS, with CPU and GPU sampled once per second.
+4. The stripped `libvulkan_powervr_mesa.so` installed as the system default.
 
-## Guard for the Apple VXD HEVC picture refusal
+Keep `/usr/lib/libvulkan_powervr_mesa.so.bak-pre-gemini-4-neon` when you install. Chromium runs as `tablet` on `:0`. Never use headless or `--disable-quic`. Raw logs and images go in `../webgpu/test-artifacts/`.
 
-The active root-owned guard is in `/opt/gpt-6.2-astra-access_inventory-wtruby-testgpu-v3-9b2cc5cd4730/` on the tablet. A fresh journal line reporting an Apple VXD HEVC picture refusal stops the task unit. The historical journal summary preserves prior refusals. The manifest digest is `5e80b86b69d2889fe9a59f40f011819c800857c61c28d8bfb6e69a085ced6cba`. The policy digest is `9b2cc5cd4730a2db0bdee6c890c8d4241ab8b3cc8a5a85e0494b01ece2854290`.
+## State
 
-Four host policy tests passed in 0.071 seconds, including a replay of the actual request refusal and four unrelated-line controls. The Ruby test process used 0.061 CPU seconds and peaked at 19,008 KiB RSS. All staged file hashes verified on the tablet. This iteration used saved log lines. The previous guard handoff is in `agent/archive/continue-gpt-6.2-astra-access_inventory-wtruby-20261128T165511Z.md`.
+- Commits on this worktree, newest first:
+  - `f63066c6` A vertex output that comes from a NIR register gets its own register copy. Before, the pending output lost its pin when the register died (comet pipeline 51: f0_.w came out NaN).
+  - `3868ac44` lower_output_decl_regs no longer moves output stores into divergent ifs or loops, because output writes ignore the execution mask. A pending top-level output of the same component is now written before an in-branch store.
+  - `cc1c4eb2` Shift counts are masked with `& 31` in every stage, not only compute. A10 shifts give 0 for counts of 32 or more, and NIR drops WGSL's mask. This one made the scene appear at all.
+- Staged on the iPad: `/opt/claude-out` (f63066c6). `/usr/lib` is still the old 8754b683, not yet installed.
+- Game status with /opt/claude-out:
+  - The full scene renders (character, railing, bicycle, city).
+  - FPS is 6–10 in the harness windows (17 in early ones).
+  - One fragment hang in the first few frames in 2 of 7 runs; 0 hangs in the other 5.
+  - **Scattered dark/grey rectangular blocks remain**: grid-aligned, roughly 32x16 px in a 1024x681 capture. See `../webgpu/test-artifacts/outfix/r7_2.png`.
 
-## Recovery evidence
+## Differential VS harness (`../webgpu/vstest/`)
 
-Ruby artifact root `../webgpu/test-artifacts/gpt-6.2-astra-branch_fixture_setup-wtruby-concurrent/` contains `recovery/prior-hevc-cpu.jsonl` (274294 bytes, SHA-256 `c55c37a700cad0f6b25653f4c2bcc9852c575490e3ebbf9977f4faefd1bd079c`) and `recovery/device.txt`. The previous boot journal ends at 12:27:30 UTC with repeated 3342336-byte apple-vxd DMA allocation failure messages and fragmented CMA. The current boot journal starts at 12:52:16 UTC. The reboot cause remains unknown.
+- `capture_wgsl.mjs` records Comet's pipelines to `wgsl/comet.json` (64 pipelines).
+- `gen_diff.mjs JSON IDX OUT.js` turns one pipeline's vertex stage into a test that writes every output as raw bits.
+- `diffrun.sh NAME JSON` runs that test on the host NVIDIA Chromium and on the iPad, then compares. Settings: `IDX=`, `ICD=`, `EXTRA="G9P_..."`, and `SANE=1` (moderate floats only; raw random words give denormal and NaN noise).
+- `mkvariant.mjs` swaps the entry's callee for a debug function to bisect.
+- Status: every captured VS (2 6 18 22 28 29 36 37 39 40 41 42 43 44 47 51) is bit-exact with SANE=1. 59 and 61 have an entry shape the generator does not recognise.
+- The blocks therefore come from fragment or compute work, not the vertex stage. The next step is to extend the generator to the FS and compute pipelines.
 
-## Available fixture
+## Debug aids
 
-All 312 hashes verified as tablet in `/home/tablet/Desktop/testgpu`. Ruby keeps the original payload under the artifact root's `package/`. Test fixtures, recipe and metadata are documented in [the concurrent fixture instructions](replay/gpt-6.2-astra-branch_fixture_setup-web-testgpu/README.md). The saved sources include the unmodified Aquarium implementation at `6d56695888ec72b1ef2674498e307f1ab4310226` and two encoded video resolutions using matching 300-frame clips. Media carries Blender Foundation CC BY 3.0 attribution. Package size 79 MiB. The tablet reported 1.6 GiB free after installation.
+- `G9P_REGTRACE=1` on `g9p_replay` prints each NIR instruction with its emitted words. In vertex code, a dest of `0x300|2r` is r, and an output word `151e 01xx` is r = xx/2. Top-level outputs are written one store late.
+- `G9P_CAPTURE=dir G9P_CAPTURE_REGS=0` captures every shader; chown the dir to tablet. `G9P_FINAL_NIR=1` prints NIR after each attempt (the last one is used).
+- `G9P_OLD_VS_ORDER`, `G9P_NO_HOIST_CF`, `G9P_NO_HOIST_OUT` and `G9P_NO_SINK` turn off VS ordering passes for A/B tests.
+- On the host, never put `pkill -f ref-prof` literally in a command: it kills the shell. Use `pkill -TERM -f 'ref-pro[f]'`.
 
-The previous version 2 guard was deployed under `/opt/gpt-6.2-astra-guard_iteration2-wtruby-testgpu-v2/`. Follow the [fixture instructions](replay/gpt-6.2-astra-branch_fixture_setup-web-testgpu/README.md) for exact launch and cleanup. The fresh tester owns the H.264 360p canary, followed by HEVC, 1,000 fish and all three together after a clean run at each preceding phase. Record decoder/renderer identity, frame progress, CPU cores, memory and hardware counters separately. Continue only on measured evidence. Full-HD and 10,000-fish measurements require their own evidence.
+## Remaining
 
-The [iteration 2 guard report](qa/gpt-6.2-astra-guard_iteration2-wtruby-policy.md) records old/new source hashes, manifest changes, static tests, timing and the original refusal. It adds no hardware acceptance result. The previous handoff was archived as `agent/archive/continue-gpt-6.2-astra-guard_iteration2-wtruby-20261128T154038Z.md`.
-
-## Setup verification
-
-Ruby ffprobe verified both resolutions contain H.264 High and HEVC Main in yuv420p at 30/1 FPS, starting at zero, lasting 10.0 seconds each. The harness passed Node syntax checking and the monitor passed Python syntax and a two-second host schema/timing smoke check. Host samples were spaced 1.000 seconds apart. Source retrieval plus primary media encoding took 22 seconds, 360p encoding took 6 seconds, and packaging, deployment and verification took 15 seconds. No build or workload was launched by the setup agent. The browser runtime, hardware attribution and rendered appearance require test evidence.
-
-## Private VA OUTPUT-ring source candidate
-
-The [source/build report](qa/gpt-6.2-astra-output_ring_candidate-wtruby.md)
-records the opt-in ring selector, actual count handling, host fault test,
-resource measurements and immutable ARM64 DSO. Functional private VA commit
-333fb2fc2fc3273186b68830d701ba55f03d3719 builds on deployed producer-sync V3.
-The candidate preserves four slots by default. Explicit values 2, 3 and 4
-enable low-volume occupancy records. A separate guarded hardware comparison
-owns functional, memory-pressure and performance qualification.
+Find and fix the dark blocks, reach a sustained 10 FPS or more, and run a 60 s soak with 0 hangs. Then install the stripped .so to /usr/lib (mode 0755) and clean /tmp on the iPad.
