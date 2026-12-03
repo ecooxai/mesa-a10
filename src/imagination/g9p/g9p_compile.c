@@ -331,6 +331,13 @@ struct g9p_ctx {
     */
    int16_t *home;
    unsigned num_homes;
+   /*
+    * A10 compute past r239: homes from G9P_SPILL_HOME are per-lane threadgroup-memory slots
+    * (SSA values only). Slot s of lane i at spill_base + 4 * (s * spill_lanes + i); the
+    * lane's byte address waits in home spill_addr_home (set up at entry, generate()).
+    */
+   unsigned num_spill_slots, spill_lanes, spill_base;
+   int spill_addr_home;
    bool oom_low;      /* the failed allocation needs r0-r15 */
    bool oom;          /* the last generate() ran out of registers */
    unsigned oom_ip;
@@ -857,6 +864,31 @@ const_reg(struct g9p_ctx *ctx, uint32_t value)
    return r;
 }
 
+#define G9P_SPILL_HOME 1024
+
+/*
+ * A spill slot's threadgroup-memory access: the store of @data or the load into @data (the
+ * shared-variable form, emit_intrinsic()): base register the lane's address, the index the
+ * slot's first lane, times 4. Its temporaries are freed again.
+ */
+static bool
+spill_access(struct g9p_ctx *ctx, unsigned slot, int data, bool store)
+{
+   const uint64_t temps = ctx->temps;
+   int t = alloc_low_temp(ctx);
+   int z = t < 0 ? -1 : const_reg(ctx, slot * ctx->spill_lanes);
+
+   z = z < 0 ? z : low_reg(ctx, z);
+   if (t < 0 || z < 0 || data < 0 || data >= 32)
+      return false;
+   g9p_mov_from_high(ctx->c, t, ctx->spill_addr_home);
+   G9P_EMIT(ctx->c, 0x2114, (1 | t << 2) << 8 | (store ? 0x80 : 0) | data << 1, 0x8900 | z << 1, 0x0002);
+   g9p_wait(ctx->c);
+   ctx->busy &= ~(ctx->temps & ~temps);
+   ctx->temps = temps;
+   return true;
+}
+
 /* The register holding @s, materializing a constant into a temporary */
 static int
 src_reg(struct g9p_ctx *ctx, nir_scalar s)
@@ -869,9 +901,13 @@ src_reg(struct g9p_ctx *ctx, nir_scalar s)
    r = ctx->reg[key(s.def, s.comp)];
    if (r < 0 && ctx->home && ctx->home[key(s.def, s.comp)] >= 0) {
       /* parked above r31: back into a temporary for this instruction */
+      const int home = ctx->home[key(s.def, s.comp)];
+
       r = alloc_temp(ctx);
+      if (r >= 0 && home >= G9P_SPILL_HOME)
+         return spill_access(ctx, home - G9P_SPILL_HOME, r, false) ? r : -1;
       if (r >= 0)
-         g9p_mov_from_high(ctx->c, r, ctx->home[key(s.def, s.comp)]);
+         g9p_mov_from_high(ctx->c, r, home);
       return r;
    }
    if (r < 0 && ctx->uni && ctx->uni[key(s.def, s.comp)] >= 0) {
@@ -942,7 +978,15 @@ park_def(nir_def *def, void *data)
          continue;
       if (ctx->pending_regs & BITFIELD64_BIT(r))
          flush_loads(ctx);
-      g9p_mov_to_high(ctx->c, ctx->home[k], r);
+      if (ctx->home[k] >= G9P_SPILL_HOME) {
+         if (!spill_access(ctx, ctx->home[k] - G9P_SPILL_HOME, r, true)) {
+            ctx->oom = true;
+            ctx->oom_ip = ctx->ip;
+            return false;
+         }
+      } else {
+         g9p_mov_to_high(ctx->c, ctx->home[k], r);
+      }
       ctx->busy &= ~BITFIELD64_BIT(r);
       ctx->reg[k] = -1;
    }
@@ -4506,7 +4550,8 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
                }
                return false;
             }
-            nir_foreach_def(instr, park_def, ctx);
+            if (!nir_foreach_def(instr, park_def, ctx))
+               return false; /* a spill store out of temporaries (ctx->oom) */
             /* G9P_REGTRACE: registers in use and the highest so far after each instruction */
             if (debug_get_option_g9p_regtrace()) {
                fprintf(stderr, "g9p: ip %3u busy %2u max r%-2u %016" PRIx64 " ", ctx->ip,
@@ -4684,7 +4729,8 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    memcpy(body, ctx->c->w, body_n * sizeof(uint16_t));
    ctx->c->n = 0;
    if (ctx->stage == MESA_SHADER_COMPUTE)
-      g9p_prologue(ctx->c, 4 * ctx->out->num_buffers, ctx->out->uses_workgroup_id || ctx->out->shared_size);
+      g9p_prologue(ctx->c, 4 * ctx->out->num_buffers,
+                   ctx->out->uses_workgroup_id || ctx->out->shared_size || ctx->num_spill_slots);
    if (stack) {
       /*
        * Fragment code: the stack at level 0, all lanes on, as Apple's first level starts
@@ -4695,6 +4741,19 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
          G9P_EMIT(ctx->c, 0x0198, g9p_st_dst(ctx->c, st), 0x0101, 0x0120, 0x0154, 0x0038);
       else
          g9p_push_init(ctx->c, st);
+   }
+   if (ctx->num_spill_slots) {
+      /* the lane's spill address, spill_base + 4 * r0 (r0 the local invocation index at entry), in its home;
+       * r1-r2 are free before the body (the stack is in r@st) */
+      if (ctx->stage != MESA_SHADER_COMPUTE || st <= 2) {
+         free(body);
+         return g9p_fail(ctx->out, "spill slots without a compute frame");
+      }
+      g9p_alu2(ctx->c, G9P_IADD, 1, 0, 0, false);
+      g9p_alu2(ctx->c, G9P_IADD, 1, 1, 1, false);
+      g9p_mov_imm(ctx->c, 2, ctx->spill_base);
+      g9p_alu2(ctx->c, G9P_IADD, 1, 1, 2, false);
+      g9p_mov_to_high(ctx->c, ctx->spill_addr_home, 1);
    }
    g9p_emit(ctx->c, body, body_n);
    if (stack)
@@ -5167,6 +5226,74 @@ lower_fs_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* The first spill slot (G9P_SPILL_HOME) no parked range overlapping [@start, @end] holds, or -1 */
+static int
+spill_slot(const struct g9p_home_range *homed, unsigned num_homed, unsigned start, unsigned end,
+           unsigned max_slots)
+{
+   for (unsigned s = 0; s < max_slots; s++) {
+      bool free = true;
+
+      for (unsigned i = 0; free && i < num_homed; i++)
+         free = homed[i].home != G9P_SPILL_HOME + (int)s || homed[i].end < start || end < homed[i].start;
+      if (free)
+         return s;
+   }
+   return -1;
+}
+
+/*
+ * A compute shader's gather (textureGather, a depth pyramid's 2x2 min): the
+ * compute form of the sample has no gather bit known yet, so it is four
+ * level-0 samples at the centres of the footprint's texels. The sampler's
+ * address mode still applies; a linear filter at a texel centre returns the
+ * texel. Gather order: (0,1), (1,1), (1,0), (0,0) from the footprint's corner.
+ */
+static bool
+lower_compute_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+       tex->is_shadow || tex->is_sparse || nir_tex_instr_has_explicit_tg4_offsets(tex) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_bias) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_lod) >= 0)
+      return false;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0 || tex->src[ci].src.ssa->num_components != 2)
+      return false;
+
+   nir_def *size = nir_i2f32(b, nir_get_texture_size(b, tex));
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *inv = nir_frcp(b, size);
+   nir_def *corner = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, tex->src[ci].src.ssa, size), -0.5));
+   static const float off[4][2] = { { 0.5f, 1.5f }, { 1.5f, 1.5f }, { 1.5f, 0.5f }, { 0.5f, 0.5f } };
+   nir_def *comp[4];
+
+   for (unsigned i = 0; i < 4; i++) {
+      nir_tex_instr *s = nir_tex_instr_create(b->shader, tex->num_srcs + 1);
+
+      s->op = nir_texop_txl;
+      s->sampler_dim = tex->sampler_dim;
+      s->dest_type = tex->dest_type;
+      s->coord_components = 2;
+      s->texture_index = tex->texture_index;
+      s->sampler_index = tex->sampler_index;
+      s->texture_non_uniform = tex->texture_non_uniform;
+      s->sampler_non_uniform = tex->sampler_non_uniform;
+      nir_def *c = nir_fmul(b, nir_fadd(b, corner, nir_imm_vec2(b, off[i][0], off[i][1])), inv);
+      for (unsigned j = 0; j < tex->num_srcs; j++) {
+         s->src[j].src_type = tex->src[j].src_type;
+         s->src[j].src = nir_src_for_ssa((int)j == ci ? c : tex->src[j].src.ssa);
+      }
+      s->src[tex->num_srcs] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      nir_def_init(&s->instr, &s->def, 4, tex->def.bit_size);
+      nir_builder_instr_insert(b, &s->instr);
+      comp[i] = nir_channel(b, &s->def, tex->component);
+   }
+   nir_def_replace(&tex->def, nir_vec(b, comp, 4));
+   return true;
+}
+
 /* One function, globals as locals; buffers and push constants lowered */
 static void
 lower_front(nir_shader *nir)
@@ -5197,6 +5324,7 @@ lower_front(nir_shader *nir)
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                glsl_get_natural_size_align_bytes);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_compute_tg4, nir_metadata_control_flow, NULL);
    }
    NIR_PASS(_, nir, nir_shader_alu_pass, lower_find_msb,
             nir_metadata_control_flow, NULL);
@@ -7233,6 +7361,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
     */
    ctx.home = ralloc_array(mem_ctx, int16_t, impl->ssa_alloc * 4);
    memset(ctx.home, -1, impl->ssa_alloc * 4 * sizeof(*ctx.home));
+   ctx.spill_addr_home = -1;
    /*
     * Homes are shared: a value parks in the first one no other parked value is live in.
     * One home each ran out at 96 in Firefox's shaders.
@@ -7369,13 +7498,16 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                                                  MAX2(out->local_size[1], 1) *
                                                  MAX2(out->local_size[2], 1)))
                          /* A10 compute: bank-0 homes too, the A9's per-workgroup budget */
-                         : g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
-                                            MAX2(out->local_size[1], 1) *
-                                            MAX2(out->local_size[2], 1));
+                         : MIN2(g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
+                                                 MAX2(out->local_size[1], 1) *
+                                                 MAX2(out->local_size[2], 1)),
+                                /* G9P_COMPUTE_MAX_HOMES (tests): fewer, to make small kernels spill */
+                                debug_get_num_option("G9P_COMPUTE_MAX_HOMES", 208));
             int home = -1;
 
             for (unsigned h = 0; home < 0 && h < max_homes; h++) {
-               bool free = !(stage == MESA_SHADER_COMPUTE && 32 + (int)h > 239);
+               bool free = !(stage == MESA_SHADER_COMPUTE && 32 + (int)h > 239) &&
+                           32 + (int)h != ctx.spill_addr_home;
 
                for (unsigned i = 0; free && i < num_homed; i++)
                   free = homed[i].home != 32 + (int)h || homed[i].end < start || end < homed[i].start;
@@ -7396,6 +7528,88 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                              ctx.num_homes, max_homes, ctx.oom_ip);
                }
             }
+            /*
+             * A10 compute past its homes: an SSA value goes to a threadgroup-memory slot of its
+             * lane (spill_access()). The lane's address takes a home of its own: the highest one
+             * without a NIR register, whose values move to slots first.
+             */
+            if (home < 0 && stage == MESA_SHADER_COMPUTE && !out->a9 && max_homes &&
+                !getenv("G9P_NO_COMPUTE_SPILL")) {
+               const unsigned lanes = MAX2(out->local_size[0], 1) * MAX2(out->local_size[1], 1) *
+                                      MAX2(out->local_size[2], 1);
+               const unsigned base = G9P_SHARED_BASE + align(out->shared_size, 16);
+               const unsigned limit = 16384; /* maxComputeSharedMemorySize, bytes after the IDs too */
+               const unsigned max_slots = limit > base ? (limit - base) / (4 * lanes) : 0;
+               bool ok = max_slots > 0;
+
+               if (ok && ctx.spill_addr_home < 0) {
+                  int h = -1;
+
+                  for (int c = 32 + (int)MIN2(max_homes, 208) - 1; h < 0 && c >= 32; c--) {
+                     bool decl = false;
+
+                     for (unsigned i = 0; !decl && i < num_homed; i++)
+                        decl = homed[i].home == c && ctx.is_decl[homed[i].key];
+                     if (!decl)
+                        h = c;
+                  }
+                  ok = h >= 0;
+                  for (unsigned i = 0; ok && i < num_homed; i++) {
+                     if (homed[i].home != h)
+                        continue;
+                     const int sl = spill_slot(homed, num_homed, homed[i].start, homed[i].end, max_slots);
+
+                     ok = sl >= 0;
+                     if (ok) {
+                        homed[i].home = G9P_SPILL_HOME + sl;
+                        ctx.home[homed[i].key] = homed[i].home;
+                        ctx.num_spill_slots = MAX2(ctx.num_spill_slots, (unsigned)sl + 1);
+                     }
+                  }
+                  if (ok) {
+                     ctx.spill_addr_home = h;
+                     ctx.spill_lanes = lanes;
+                     ctx.spill_base = base;
+                     ctx.num_homes = MAX2(ctx.num_homes, (unsigned)h - 31);
+                  }
+               }
+               if (ok && !victim_decl) {
+                  const int sl = spill_slot(homed, num_homed, start, end, max_slots);
+
+                  if (sl >= 0) {
+                     home = G9P_SPILL_HOME + sl;
+                     ctx.num_spill_slots = MAX2(ctx.num_spill_slots, (unsigned)sl + 1);
+                  }
+               }
+               /* a NIR register (read in place, nir_reg()): a home whose values in its range move to slots */
+               for (int h = 32; ok && victim_decl && home < 0 && h < 32 + (int)max_homes && h <= 239; h++) {
+                  bool movable = h != ctx.spill_addr_home;
+
+                  for (unsigned i = 0; movable && i < num_homed; i++)
+                     movable = homed[i].home != h || homed[i].end < start || end < homed[i].start ||
+                               !ctx.is_decl[homed[i].key];
+                  if (!movable)
+                     continue;
+                  for (unsigned i = 0; movable && i < num_homed; i++) {
+                     if (homed[i].home != h || homed[i].end < start || end < homed[i].start)
+                        continue;
+                     const int sl = spill_slot(homed, num_homed, homed[i].start, homed[i].end, max_slots);
+
+                     movable = sl >= 0;
+                     if (movable) {
+                        homed[i].home = G9P_SPILL_HOME + sl;
+                        ctx.home[homed[i].key] = homed[i].home;
+                        ctx.num_spill_slots = MAX2(ctx.num_spill_slots, (unsigned)sl + 1);
+                     }
+                  }
+                  if (movable)
+                     home = h;
+               }
+               if (home < 0 && getenv("G9P_PIPELOG"))
+                  fprintf(stderr, "g9p: spill failed at instruction %u: %s, %u slots of %u, address home %d\n",
+                          ctx.oom_ip, victim_decl ? "NIR register" : "value", ctx.num_spill_slots, max_slots,
+                          ctx.spill_addr_home);
+            }
             if (home < 0) {
                if (batch)
                   break;
@@ -7413,7 +7627,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
             }
             homed[num_homed++] = (struct g9p_home_range){ start, end, victim, (int16_t)home };
             ctx.home[victim] = home;
-            ctx.num_homes = MAX2(ctx.num_homes, (unsigned)home - 31);
+            if (home < G9P_SPILL_HOME)
+               ctx.num_homes = MAX2(ctx.num_homes, (unsigned)home - 31);
          }
       }
    }
@@ -7539,6 +7754,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       }
    }
 
+   if (ctx.num_spill_slots) {
+      out->shared_size = ctx.spill_base - G9P_SHARED_BASE + 4 * ctx.num_spill_slots * ctx.spill_lanes;
+      if (getenv("G9P_PIPELOG"))
+         fprintf(stderr, "g9p: compute spills %u slots of %u lanes to threadgroup memory at %u (address in r%d)\n",
+                 ctx.num_spill_slots, ctx.spill_lanes, ctx.spill_base, ctx.spill_addr_home);
+   }
    out->num_regs = MAX2(st + 1, ctx.num_homes || ctx.num_vs_high
                                    ? 32 + ctx.num_homes + ctx.num_vs_high
                                    : 0);
