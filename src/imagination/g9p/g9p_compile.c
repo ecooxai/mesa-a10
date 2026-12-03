@@ -279,6 +279,9 @@ struct g9p_ctx {
    unsigned if_depth;
    int frag_depth;
    int frag_mask; /* its coverage word's register, or -1 */
+   /* a shader writing its depth: the discard's condition, kept for the end (or -1) */
+   int disc_reg;
+   bool defer_discard;
    struct g9p_vs_store vs_stores[4 * 64];
    unsigned num_vs_high;
    unsigned num_vs_stores;
@@ -4106,6 +4109,25 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
 
       if (r < 0 || zero < 0)
          return false;
+      if (ctx->defer_discard) {
+         /* its condition in its own register, for the depth's mask level at the end */
+         if (ctx->disc_reg >= 0)
+            return g9p_fail(ctx->out, "two discards in a shader writing its depth");
+         if (ctx->temps & BITFIELD64_BIT(r)) {
+            int own = alloc_reg(ctx);
+
+            if (own < 0)
+               return false;
+            g9p_alu2(ctx->c, G9P_OR, own, r, r, false);
+            r = own;
+         }
+         pin(ctx, r);
+         ctx->disc_reg = r;
+         ctx->c->uses_stack = true; /* the epilogue's push */
+         release(ctx, &intr->instr);
+         ctx->out->uses_discard = true;
+         return true;
+      }
       g9p_discard_cmp(ctx->c, G9P_DISCARD_INE, r, zero);
       release(ctx, &intr->instr);
       ctx->out->uses_discard = true;
@@ -4635,6 +4657,27 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
    return true;
 }
 
+/* The fragment shader writes gl_FragDepth (an output variable, or its store after lower_io) */
+static bool
+writes_frag_depth(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+      if (var->data.location == FRAG_RESULT_DEPTH)
+         return true;
+   }
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_output &&
+                nir_intrinsic_io_semantics(nir_instr_as_intrinsic(instr)).location == FRAG_RESULT_DEPTH)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* One code generation with the mask stack in @st */
 static bool
 generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
@@ -4661,6 +4704,9 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    ctx->frag_depth = -1;
    ctx->if_depth = 0;
    ctx->frag_mask = -1;
+   ctx->disc_reg = -1;
+   ctx->defer_discard = ctx->stage == MESA_SHADER_FRAGMENT &&
+                        writes_frag_depth(impl->function->shader);
    ctx->num_vs_high = 0;
    ctx->max_reg = 0;
    ctx->st = st;
@@ -4914,9 +4960,22 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
          colour |= ctx->colour[i] >= 0;
       for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
          words += ctx->out->targets[t].present ? g9p_output_words(ctx->out->targets[t].output) : 0;
-      /* Before the colour moves, which may take these registers (as Apple's order) */
-      if (ctx->frag_depth >= 0)
+      /*
+       * Before the colour moves, which may take these registers (as Apple's order).
+       * A shader writing its depth and discarding: the depth only from the lanes kept, under
+       * a mask level, and no discard instruction (Rogue's form, a predicated `depthf`).
+       * The ISP keeps the depth buffer where no depth came. A `6004` anywhere in such a
+       * shader made whole 8x8 groups or tiles take the rasterized depth instead, at
+       * random, even when no lane discarded (comet's depth rebuild, cs/gen_deepvar.mjs).
+       */
+      if (ctx->disc_reg >= 0 && ctx->frag_depth >= 0) {
+         g9p_cmp_imm(ctx->c, G9P_UGT, ctx->disc_reg, 0);
+         g9p_push_if(ctx->c, ctx->st, true);
          G9P_EMIT(ctx->c, 0x2104, 2 * ctx->frag_depth);
+         g9p_pop_levels(ctx->c, ctx->st, 1);
+      } else if (ctx->frag_depth >= 0) {
+         G9P_EMIT(ctx->c, 0x2104, 2 * ctx->frag_depth);
+      }
       if (ctx->frag_mask >= 0)
          G9P_EMIT(ctx->c, 0x6104, 2 * ctx->frag_mask);
       if (colour) {
@@ -8353,6 +8412,47 @@ g9p_compile_vertex_attempts(nir_shader *nir, const struct g9p_vertex_attrib *att
 }
 
 /*
+ * A shader that writes its depth: its discards at the top level as one
+ * demote_if at the end, whose condition masks the depth write in the
+ * epilogue instead of a discard instruction (see generate())
+ */
+static bool
+discards_to_end(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_def *cond = NULL;
+   nir_builder b;
+
+   if (!writes_frag_depth(nir))
+      return nir_no_progress(impl);
+   b = nir_builder_at(nir_after_impl(impl));
+   nir_foreach_block_safe(block, impl) {
+      if (block->cf_node.parent->type != nir_cf_node_function)
+         continue;
+      nir_foreach_instr_safe(instr, block) {
+         nir_intrinsic_instr *intr;
+         nir_def *c;
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_demote && intr->intrinsic != nir_intrinsic_terminate &&
+             intr->intrinsic != nir_intrinsic_demote_if && intr->intrinsic != nir_intrinsic_terminate_if)
+            continue;
+         c = intr->intrinsic == nir_intrinsic_demote_if || intr->intrinsic == nir_intrinsic_terminate_if
+                ? intr->src[0].ssa
+                : nir_imm_true(&b);
+         cond = cond ? nir_ior(&b, cond, c) : c;
+         nir_instr_remove(instr);
+      }
+   }
+   if (!cond)
+      return nir_no_progress(impl);
+   nir_demote_if(&b, cond);
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+/*
  * `if (c) discard;` (an if with only a demote/terminate in its then-branch
  * and an empty else) to demote_if(c)/terminate_if(c), which compile to a
  * compare and `6004`
@@ -8723,6 +8823,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    lower_front(nir);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
+   NIR_PASS(_, nir, discards_to_end);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_centroid, nir_metadata_control_flow, NULL);
    find_flat_varyings(nir, out);
    lower_io(nir);

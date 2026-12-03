@@ -2654,6 +2654,23 @@ g9p_ds_isp_words(const struct pvr_cmd_buffer *cmd_buffer, unsigned pass, bool sc
 }
 
 /*
+ * The ISP pass type: 5 depth feedback for a shader's depth, 1 translucent for
+ * tile reads (blending, colour masks), 4 punch-through for discards, else 0.
+ * A shader's depth comes first: as translucent its depth is lost and the
+ * draw's depth is 0 (comet's depth rebuild has a colour target with a write
+ * mask of 0, which reads the tile).
+ */
+static unsigned
+g9p_pass_type(const struct pvr_g9p_graphics_state *state)
+{
+   if (state->writes_depth)
+      return 5u;
+   if (state->uses_fbfetch && !state->writes_coverage)
+      return 1u;
+   return state->uses_discard ? 4u : 0u;
+}
+
+/*
  * A draw in a render whose attachment has a stencil aspect: its ISP words
  * replace the depth-only ones of emit_draw()
  */
@@ -2663,7 +2680,7 @@ g9p_ds_draw_isp(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_gr
 {
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-   const unsigned pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   const unsigned pass = g9p_pass_type(state);
 
    if (!hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
        !vk_format_has_stencil(info->attachments[hw->ds_attach_idx]->vk.format))
@@ -3098,7 +3115,7 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
     */
    /* a shader's depth (iOS `fragdepth`): pass 5, and bit 20 of the ISPA words off */
    /* a written coverage with tile reads: punch-through, or the samples it drops are lost */
-   pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   pass = g9p_pass_type(state);
    const uint32_t obj = g9p_isp_objtype(&cmd_buffer->vk.dynamic_graphics_state) << 28 |
                         g9p_isp_line_width(&cmd_buffer->vk.dynamic_graphics_state) << 8;
 
